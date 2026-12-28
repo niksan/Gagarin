@@ -369,7 +369,10 @@ template<bool Packed,bool Branch=false,bool Fast=false> __global__ __launch_boun
                 #pragma unroll
                 for(int z=0;z<4;z++){
                     float w=u[o][z]=exp2(u[o][z]);
-                    mass[z/2]=fmaf(w,z%2?v.y:v.x,mass[z/2]);
+                    // A masked row may still hold arbitrary FFN tile bits. A
+                    // zero probability alone does not suppress a NaN inverse.
+                    float inverse=w==0.f?0.f:(z%2?v.y:v.x);
+                    mass[z/2]=fmaf(w,inverse,mass[z/2]);
                     peak[z/2]=fmaxf(peak[z/2],w);
                 }
             }

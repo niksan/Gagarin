@@ -92,8 +92,11 @@ class Runner:
             cmd.append("--adaptive-prefill")
         if getattr(args, "serial_sampling", False):
             cmd.append("--serial-sampling")
+        for flag in ("overlap_ffn", "mapped_draft_tables", "bounded_prefix"):
+            if getattr(args, flag, False):
+                cmd.append("--" + flag.replace("_", "-"))
         for flag in ("cvec", "cvec_scale", "cvec_layers", "gguf", "draft_gguf", "kv_type", "vram_budget",
-                     "draft_pair_scale"):
+                     "draft_pair_scale", "host_ffn_layers", "ffn_cache_until"):
             value = getattr(args, flag, None)
             if value is not None:
                 cmd.extend(["--" + flag.replace("_", "-"), str(value)])
@@ -371,6 +374,11 @@ def main():
                             help="Experimental shared-history attention, includes --draft-tree")
         parser.add_argument("--adaptive-prefill", action="store_true",
                             help="Experimental 512/256-row GGUF prefill, includes --fast-prefill and uses extra VRAM")
+        parser.add_argument("--host-ffn-layers", type=int, help="Stage N GGUF feed-forward layers from pinned RAM")
+        parser.add_argument("--ffn-cache-until", type=int, help="Cache staged weights in unused global KV space up to N tokens")
+        parser.add_argument("--overlap-ffn", action="store_true", help="Overlap staged gate/up transfers with GPU work")
+        parser.add_argument("--mapped-draft-tables", action="store_true", help="Map DFlash-2 selector tables from pinned RAM")
+        parser.add_argument("--bounded-prefix", action="store_true", help="Use sparse checkpoints plus recent edit checkpoints")
         parser.add_argument("--draft-pair-scale", type=float,
                             help="Experimental DFlash-2 token-pair score weight, 0 to 1 (default 1)")
     parser.add_argument("--serial-sampling", action="store_true",
@@ -394,6 +402,21 @@ def main():
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=18000)
     args = parser.parse_args()
+    if getattr(args, "host_ffn_layers", None) is not None and not 0 <= args.host_ffn_layers <= 52:
+        parser.error("--host-ffn-layers must be between 0 and 52")
+    if getattr(args, "ffn_cache_until", None):
+        cutoff = args.ffn_cache_until
+        if not 8192 <= cutoff <= args.capacity // 2 or cutoff % 512:
+            parser.error("--ffn-cache-until must be a multiple of 512 between 8192 and half the context")
+    if not metal:
+        if (args.ffn_cache_until or args.overlap_ffn or args.mapped_draft_tables) and not args.host_ffn_layers:
+            parser.error("FFN transfer options require --host-ffn-layers")
+        if args.overlap_ffn and args.host_ffn_layers == 52:
+            parser.error("--overlap-ffn supports up to 51 host layers")
+        if args.host_ffn_layers or args.bounded_prefix:
+            if (args.gpus != 1 or not args.gguf or not args.draft_gguf or args.no_draft
+                    or args.kv_type not in (None, "int8") or args.vram_budget):
+                parser.error("use one CUDA GPU, GGUF target and draft, INT8 KV and no --vram-budget")
     if getattr(args, "draft_pair_scale", None) is not None:
         if not 0 <= args.draft_pair_scale <= 1:
             parser.error("--draft-pair-scale must be between 0 and 1")

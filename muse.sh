@@ -22,9 +22,9 @@ HELP
 HELP
     fi
     cat <<'HELP'
-./muse.sh serve 64k|512k|1m [options]   Local API on 127.0.0.1:18000
-./muse.sh chat  64k|512k|1m [options]   Interactive chat or --prompt TEXT
-./muse.sh check 64k|512k|1m [options]   Test retrieval through a running local API
+./muse.sh serve 64k|256k|512k|1m [options]   Local API on 127.0.0.1:18000
+./muse.sh chat  64k|256k|512k|1m [options]   Interactive chat or --prompt TEXT
+./muse.sh check 64k|256k|512k|1m [options]   Test retrieval through a running local API
 
 Set MODEL_DIR to reuse an existing model directory. On CUDA, --host-embed
 maps packed input embeddings from RAM. With serve or chat, --max-tokens 0 uses the
@@ -79,6 +79,7 @@ fi
 command="$1"
 case "${2:-}" in
     64k|64K|65536) capacity=65536 ;;
+    256k|256K|262144) capacity=262144 ;;
     512k|512K|524288) capacity=524288 ;;
     1m|1M|1048576) capacity=1048576 ;;
     *) usage >&2; exit 2 ;;

@@ -113,7 +113,7 @@ if(GLIMMER_CUDA)
   set(inference_objects ${de_objects} pp_linear.o pp_transport.o)
   list(REMOVE_ITEM inference_objects test_block_de.o)
   if(GLIMMER_GGUF)
-    target_sources(glimmer_weights PRIVATE glimmer/weights/gguf.cpp glimmer/weights/gguf_tile.cpp)
+    target_sources(glimmer_weights PRIVATE glimmer/weights/gguf.cpp glimmer/weights/gguf_tile.cpp ../quant/dequant.cpp)
     target_compile_definitions(glimmer_weights PRIVATE GLIMMER_GGUF)
     target_include_directories(glimmer_weights PRIVATE ../../include)
     set(gguf_flags -DGLIMMER_GGUF -I${CMAKE_CURRENT_SOURCE_DIR}/../../include)
@@ -123,6 +123,10 @@ if(GLIMMER_CUDA)
               glimmer/kernels/gguf_tile.cuh glimmer/kernels/float_norm.cuh ${attn_headers} glimmer/weights/gguf_tile.hpp
               glimmer/kernels/linear.cuh glimmer/weights/layout.hpp ../../include/strata/quant/strata-quant-common.h)
     list(APPEND inference_objects gguf.o)
+    add_custom_command(OUTPUT test_attention
+      COMMAND ${NVCC} ${flags} -O3 -Xcompiler=-fopenmp -L${bin}/../lib ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_attention.cu attn_int8.o -lgomp -o test_attention
+      DEPENDS tests/test_attention.cu attn_int8.o)
+    add_custom_target(attention_int8 DEPENDS test_attention)
     if(GLIMMER_LLAMA_ROOT)
       set(ggml_bin "${GLIMMER_LLAMA_ROOT}/build/bin")
       add_custom_command(OUTPUT check_gguf
@@ -132,11 +136,7 @@ if(GLIMMER_CUDA)
         DEPENDS tests/test_gguf.cu gguf.o linear.o tp_collectives.o glimmer_weights)
       add_custom_target(gguf_parity ALL DEPENDS check_gguf)
       add_test(NAME gguf_parity COMMAND ${CMAKE_CURRENT_BINARY_DIR}/check_gguf)
-      add_custom_command(OUTPUT test_attention
-        COMMAND ${NVCC} ${flags} -O3 -Xcompiler=-fopenmp -L${bin}/../lib ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_attention.cu attn_int8.o -lgomp -o test_attention
-        DEPENDS tests/test_attention.cu attn_int8.o)
       add_dependencies(gguf_parity attention_int8)
-      add_custom_target(attention_int8 DEPENDS test_attention)
       add_test(NAME attention_int8 COMMAND ${CMAKE_CURRENT_BINARY_DIR}/test_attention)
     endif()
   endif()

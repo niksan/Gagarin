@@ -8,8 +8,8 @@ refer to the devices visible to the process.
 
 Select `-DGLIMMER_GGUF=ON` and use the full Strata tree: the reader and
 quantization tables come from `engine/include/strata`. This backend
-targets the 52-layer Muse Glimmer 1.5 30B GSQ-RCO files and the matching
-Q4_K DFlash-2 draft, not arbitrary GGUF architectures.
+targets 52-layer Muse Glimmer 1.5 30B files with supported GGUF tensor
+types and the matching Q4_K DFlash-2 draft.
 
 ```sh
 cmake -S engine/src/glimmer15 -B build -DCMAKE_BUILD_TYPE=Release \
@@ -26,11 +26,35 @@ codes and their total size do not change. The kernels quantize the BF16
 inputs to 8 bits with one scale per 256 columns, whatever precision the
 plan names. Token embeddings live in mapped pinned host memory by default.
 Each rank has its own copy. Pass `--gpu-embed` to store them on the GPU.
+For GGUF input embeddings stored as Q4_K, Q6_K or Q8_0, the loader expands
+the file's own table to BF16 once on the CPU. This adds about 2.5 GiB of
+host storage during use alongside the mapped table. The on-disk files
+and projection formats stay unchanged.
+
+For larger models, `--host-ffn-layers N` streams the gate, up and down
+weights of N feed-forward layers from pinned RAM through two
+reusable GPU buffers. Without caching, each prompt block and each decode
+round requires new transfers over PCIe. Start at zero and use the smallest
+number of layers that fits. This experimental option is limited to one
+CUDA GPU in stdio mode with a GGUF target, GGUF draft and INT8 KV.
+Omit `--vram-budget` when using it. See [the 256K walkthrough](../../../../docs/muse-3090/gguf-256k.md)
+for memory requirements and measurements.
+
+A single `--host-ffn-layers 1` may save little or no memory because two
+upload buffers must be allocated. By default, the first N layers are staged.
+Set `--host-ffn-layers` before using `--ffn-cache-until`, `--overlap-ffn`
+or `--mapped-draft-tables`. The `--bounded-prefix` option works independently
+on the same GGUF backend.
 
 | Option | Effect |
 | --- | --- |
 | `--max-ctx N` | Standard context up to 262144, experimental GGUF up to 1048576 on one GPU with INT8 KV and a GGUF draft. The KV cache is allocated in full at startup. |
 | `--kv-type q4`, `int8`, `auto` | Global KV cache. With GGUF weights `int8` (the default) takes 6968 bytes per token on one GPU, and `q4` stores the values in 4 bits, 5512 bytes. Packed INT4 defaults to its own `q4` format, 4160 bytes. |
+| `--host-ffn-layers N` | Experimental CUDA weight streaming for 0 to 52 layers. Default 0. |
+| `--ffn-cache-until N` | Temporarily use spare global KV space for staged tiles. Use 0 to disable or a multiple of 512 between 8,192 and half the window. |
+| `--overlap-ffn` | Spread 1–51 staged layers across the model. Start the next gate/up transfers on another stream while earlier layers run. |
+| `--mapped-draft-tables` | Map the two selector codebooks in pinned RAM and size the two staging slots to the actual matrices. |
+| `--bounded-prefix` | Use sparse prefix checkpoints instead of full history pages. At up to 256K also keep checkpoints near the end for edits. |
 | `--vram-budget 12G` | Pick the KV type and prefill width that fit in 96% of the budget on each GPU, or fail before loading. |
 | `--no-draft` | Run the target alone in server mode. |
 | `--draft-pair-scale S` | Experimental CUDA stdio option. Scale the pair score in DFlash-2 proposal ranking from 0 to 1 (default 1). Requires a draft. |

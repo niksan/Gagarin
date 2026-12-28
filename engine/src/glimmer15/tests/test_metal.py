@@ -159,6 +159,25 @@ class MetalTest(unittest.TestCase):
         self.assertIn("--fast-tree-attention", cmd)
         self.assertIn("--fast-prefill", cmd)
 
+    def test_cuda_host_ffn_is_opt_in(self):
+        self.assertNotIn("--host-ffn-layers", server.Runner.cuda_command(self.args))
+        for count in (0, 3, 52):
+            self.args.host_ffn_layers = count
+            cmd = server.Runner.cuda_command(self.args)
+            self.assertEqual(cmd[cmd.index("--host-ffn-layers") + 1], str(count))
+
+    def test_cuda_streaming_flags_are_opt_in(self):
+        flags = ("--overlap-ffn", "--mapped-draft-tables", "--bounded-prefix", "--ffn-cache-until")
+        for flag in flags:
+            self.assertNotIn(flag, server.Runner.cuda_command(self.args))
+        self.args.host_ffn_layers = 3
+        self.args.ffn_cache_until = 131072
+        self.args.overlap_ffn = self.args.mapped_draft_tables = self.args.bounded_prefix = True
+        cmd = server.Runner.cuda_command(self.args)
+        for flag in flags:
+            self.assertEqual(cmd.count(flag), 1)
+        self.assertEqual(cmd[cmd.index("--ffn-cache-until") + 1], "131072")
+
     def test_cuda_forwards_zero_pair_scale(self):
         self.args.draft_pair_scale = 0.0
         cmd = server.Runner.cuda_command(self.args)

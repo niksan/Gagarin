@@ -161,6 +161,16 @@ int main(int c,char** v)try{
                     ms*1e3/reps,pairs*256*reps/ms*1e-9,double(g?at:2048)*a.groups*(a.block()/32.)*reps/ms*1e-6);
         return 0;
     }
+    // A compact KV allocation can still contain FFN data beyond the
+    // committed prefix. In particular a future inverse can be a NaN.
+    for(int n:{63,64,67,129,8195}){
+        Rig a(32,true,n);
+        auto clean=a.run({512});
+        check(cudaMemset(a.kv,0xff,size_t((n+63)/64*2)*a.groups*a.block()));
+        auto poisoned=a.run({512});
+        if(memcmp(clean.data(),poisoned.data(),clean.size()*sizeof(B)))
+            throw std::runtime_error("masked KV rows affected attention");
+    }
     for(int heads:{32,16,8})for(int kind:{0,1,2}){
         bool global=kind<2,packed=kind==1;
         Rig a(heads,global,3000,packed);

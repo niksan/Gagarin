@@ -167,10 +167,107 @@ __global__ void fold_shards(const float *xs,B *out,int count,int ranks,bool narr
 }
 Control control;
 bool host_embed=false;
+int host_ffn_layers=0;
+// Optional single-GPU GGUF layout and transfer policies.
+int compact_limit=0;
+bool bounded_prefix=false,overlap_ffn=false;
+bool mapped_tables=false;
 struct Arena {
     vector<void*> ptr;
 #ifdef GLIMMER_GGUF
     std::unique_ptr<gguf::Compute> native;
+    // Pinned copies use the same lossless tile order as GPU-resident weights.
+    // Gate and up share a pair of upload slots. Down reuses slot zero
+    // after that projection. An optional copy stream joins before gate/up.
+    struct HostTile {uint8_t *src,*dst;size_t bytes;uint8_t* resident=nullptr;};
+    std::vector<const float*> tile_order;
+    cudaStream_t copies{};
+    cudaEvent_t released{},ready{};
+    const float* pending=nullptr;
+    bool compact=false;
+    size_t full_stride=0,short_stride=0;
+    uint8_t* storage=nullptr;
+    size_t slotbytes=size_t(H)*I/256*272;
+    std::vector<void*> tables;
+    B* table(const Tensor& tensor){
+        void* p=nullptr;
+        CU(cudaHostAlloc(&p,tensor.bytes,cudaHostAllocMapped));
+        tables.push_back(p);
+        std::memcpy(p,tensor.data,tensor.bytes);
+        B* view=nullptr;
+        CU(cudaHostGetDevicePointer(&view,p,0));
+        return view;
+    }
+    // Full layout: 13 global KV buffers followed by two transfer slots.
+    // In the compact layout the shorter stride opens one contiguous
+    // region for resident weights. The local rings never move.
+    void reserve(int cap){
+        full_stride=size_t((cap+63)/64*64)/32*2*sizeof(t::KVBlock);
+        short_stride=size_t(compact_limit)/32*2*sizeof(t::KVBlock);
+        storage=alloc<uint8_t>(13*full_stride+2*slotbytes);
+        stages[0]=storage+13*full_stride;
+        stages[1]=stages[0]+slotbytes;
+    }
+    void change(bool small,int keep){
+        if(!storage||small==compact)return;
+        // The global KV slabs are 2:1 or wider. Moves go backwards
+        // during expansion. Each individual copy is non-overlapping.
+        require(keep<=compact_limit,"live KV would be truncated");
+        size_t used=size_t((keep+31)/32)*2*sizeof(t::KVBlock);
+        for(int i=1;i<13 && used;i++){
+            int layer=small?i:13-i;
+            auto in=storage+layer*(small?full_stride:short_stride);
+            auto out=storage+layer*(small?short_stride:full_stride);
+            CU(cudaMemcpy(out,in,used,cudaMemcpyDeviceToDevice));
+        }
+        // Reuse both temporary upload slots only when all weights fit.
+        size_t left=13*(full_stride-short_stride);
+        if(host_bytes<=left+2*slotbytes)left+=2*slotbytes;
+        uint8_t* dst=storage+13*short_stride;
+        size_t saved=0;
+        for(auto key:tile_order){
+            auto& t=host_tiles.at(key);
+            t.resident=nullptr;
+            if(!small||left<t.bytes)continue;
+            CU(cudaMemcpy(dst,t.src,t.bytes,cudaMemcpyHostToDevice));
+            t.resident=dst;
+            left-=t.bytes;dst+=t.bytes;saved+=t.bytes;
+        }
+        compact=small;
+        cerr<<"kv layout "<<(small?"compact":"expanded")<<" kept "<<keep
+            <<" resident FFN "<<saved<<" streaming "<<host_bytes-saved<<" bytes\n";
+    }
+    void prefetch(l::Weight gate,l::Weight up,cudaStream_t st){
+        auto a=host_tiles.find(gate.norm),b=host_tiles.find(up.norm);
+        if(a==host_tiles.end()||b==host_tiles.end()||(a->second.resident&&b->second.resident))return;
+        require(!pending,"unpaired async FFN upload");
+        CU(cudaEventRecord(released,st));
+        CU(cudaStreamWaitEvent(copies,released,0));
+        for(auto it:{a,b}){
+            const auto& t=it->second;
+            if(!t.resident)CU(cudaMemcpyAsync(t.dst,t.src,t.bytes,cudaMemcpyHostToDevice,copies));
+        }
+        CU(cudaEventRecord(ready,copies));
+        pending=gate.norm;
+    }
+    std::map<const float*,HostTile> host_tiles;
+    uint8_t* stages[2]={};
+    size_t host_bytes=0;
+    void stage(l::Job& j,cudaStream_t stream){
+        if(host_tiles.empty())return;
+        bool fetched=false;
+        if(pending && j.count==2 && pending==j.w[0].norm){
+            CU(cudaStreamWaitEvent(stream,ready,0));
+            pending=nullptr;fetched=true;
+        }
+        for(int i=0;i<j.count;++i){
+            auto it=host_tiles.find(j.w[i].norm);
+            if(it==host_tiles.end())continue;
+            const auto& t=it->second;
+            if(t.resident)j.w[i].codes=t.resident;
+            else if(!fetched)CU(cudaMemcpyAsync(t.dst,t.src,t.bytes,cudaMemcpyHostToDevice,stream));
+        }
+    }
 #endif
     void *pinned=nullptr;
     size_t bytes=0;
@@ -183,7 +280,7 @@ struct Arena {
         const auto& h=w.at(key);
         return alloc<B>(h.bytes/2,(const B*)h.data);
     }
-    l::Weight weight(Matrix w,Slice slice){
+    l::Weight weight(Matrix w,Slice slice,int host_slot=-1){
 #ifdef GLIMMER_GGUF
         if(w.ggml){
             auto [row,n,col,k]=slice;
@@ -202,6 +299,24 @@ struct Arena {
             if(w.interleaved){
                 require(!(row%128)&&!(n%128),"partial GGUF RoPE head");
                 for(int i=0;i<n;i++)order.push_back(i/128*128+(i%64)*2+(i%128)/64);
+            }
+            if(host_slot>=0){
+                const size_t max_bytes=slotbytes;
+                require(host_slot<2 && bytes<=max_bytes,"invalid staged FFN geometry");
+                auto& stage=stages[host_slot];
+                if(!stage)stage=alloc<uint8_t>(max_bytes);
+                auto norm=alloc<float>(n);
+                auto& saved=host_tiles[norm];
+                tile_order.push_back(norm);
+                saved={nullptr,stage,bytes};
+                CU(cudaHostAlloc(&saved.src,bytes,cudaHostAllocDefault));
+                host_bytes+=bytes;
+                gguf::pack_tiles(w.ggml,w.codes+row*pitch+(col/256)*w.bytes256,pitch,n,layout.groups(),
+                                 order.empty()?nullptr:order.data(),saved.src);
+                CU(cudaMemcpy(stage,saved.src,bytes,cudaMemcpyHostToDevice));
+                l::Weight packed{layout,stage,nullptr,norm};
+                native->measure(packed,norm,nullptr);
+                return packed;
             }
             std::unique_ptr<uint8_t[]> tiles(new uint8_t[bytes]);
             gguf::pack_tiles(w.ggml,w.codes+row*pitch+(col/256)*w.bytes256,pitch,n,layout.groups(),
@@ -239,7 +354,17 @@ struct Arena {
         CU(cudaHostGetDevicePointer(&device,pinned,0));
         return {{a.n,a.k,0,30},device,nullptr};
     }
-    ~Arena(){for(auto p:ptr)cudaFree(p);if(pinned)cudaFreeHost(pinned);}
+    ~Arena(){
+        for(auto p:ptr)cudaFree(p);
+        if(pinned)cudaFreeHost(pinned);
+#ifdef GLIMMER_GGUF
+        for(void* p:tables)cudaFreeHost(p);
+        if(copies)cudaStreamDestroy(copies);
+        if(ready)cudaEventDestroy(ready);
+        if(released)cudaEventDestroy(released);
+        for(auto& item:host_tiles)if(item.second.src)cudaFreeHost(item.second.src);
+#endif
+    }
 };
 struct Mesh {
     int nr,na;
@@ -362,6 +487,18 @@ struct Rank: t::Linear {
     d::Scratch *buf=nullptr;
     t::DraftTree* tree=nullptr;
     t::TreeLayers tree_layers{};
+    bool on_host[52]{};
+    void set_kv_layout(bool small,int keep){
+#ifdef GLIMMER_GGUF
+        if(!mem.storage||small==mem.compact)return;
+        sync();
+        mem.change(small,keep);
+        for(int j=3;j<52;j+=4){
+            w.keys[j]=mem.storage+(j/4)*(small?mem.short_stride:mem.full_stride);
+            tree_layers.kv[j]=static_cast<t::KVBlock*>(w.keys[j]);
+        }
+#endif
+    }
     void enable_tree(){
         require(n==1 && head.l.ggml && w.split8 && !w.packed && cache && !sim && !teacher && !directed,
                 "tree verification requires one CUDA GPU, GGUF, DFlash-2 and INT8 KV");
@@ -463,6 +600,28 @@ struct Rank: t::Linear {
 #ifdef GLIMMER_GGUF
         if(tiles||(!dr.matrices().empty()&&dr.matrices().at("fc").ggml))
             mem.native=std::make_unique<gguf::Compute>(nullptr);
+        auto host_layer=[](int j){return overlap_ffn?(j+1)*51/host_ffn_layers-1:j;};
+        for(int j=0;j<host_ffn_layers;j++)on_host[host_layer(j)]=true;
+        if(mapped_tables){
+            size_t largest=0;
+            for(int j=0;j<host_ffn_layers;j++){
+                int layer=host_layer(j);
+                string prefix="model.language_model.layers."+std::to_string(layer)+".mlp.";
+                for(string key:{"gate_proj","up_proj","down_proj"}){
+                    auto w=wt.matrices().at(prefix+key);
+                    size_t bytes=size_t(w.n)/8*(w.k/256)*gguf::tile_bytes(w.ggml);
+                    largest=std::max(largest,bytes);
+                }
+            }
+            mem.slotbytes=largest;
+            cerr<<"FFN upload slot bytes "<<largest<<"\n";
+        }
+        if(compact_limit)mem.reserve(capacity);
+        if(overlap_ffn){
+            CU(cudaStreamCreateWithFlags(&mem.copies,cudaStreamNonBlocking));
+            CU(cudaEventCreateWithFlags(&mem.ready,cudaEventDisableTiming));
+            CU(cudaEventCreateWithFlags(&mem.released,cudaEventDisableTiming));
+        }
 #endif
         embedding=mem.embed(wt.matrices().at("model.language_model.embed_tokens"));
         if(tiles)cfg.fused=false;
@@ -471,7 +630,9 @@ struct Rank: t::Linear {
         for(int j=0;j<52;++j){
             string root="model.language_model.layers."+std::to_string(j)+".";
             auto proj=[&](string p,int r,int rows,int col,int k){
-                return mem.weight(wt.matrices().at(root+p+"_proj"),{r,rows,col,k});
+                int slot=-1;
+                if(on_host[j] && p.rfind("mlp.",0)==0)slot=p=="mlp.up"?1:0;
+                return mem.weight(wt.matrices().at(root+p+"_proj"),{r,rows,col,k},slot);
             };
             int kr=ar*2/na;
             auto& a=layers[j];
@@ -493,6 +654,9 @@ struct Rank: t::Linear {
             if(w.split8){
                 int positions=j%4==3?(capacity+63)/64*64:t::ring8;
                 size_t blocks=size_t(positions/32)*(kv/128);
+#ifdef GLIMMER_GGUF
+                if(mem.storage && j%4==3){w.keys[j]=mem.storage+(j/4)*mem.full_stride;continue;}
+#endif
                 w.keys[j]=j%4==3&&w.packed?(void*)mem.alloc<t::KVPacked>(blocks):mem.alloc<t::KVBlock>(blocks);
                 continue;
             }
@@ -544,6 +708,9 @@ struct Rank: t::Linear {
                     "insufficient free VRAM on rank "+std::to_string(id)+", lower --max-context");
         }
         w.partial=mem.alloc<t::Partial>(partials);
+#ifdef GLIMMER_GGUF
+        if(host_ffn_layers)cerr<<"host FFN layers "<<host_ffn_layers<<", pinned bytes "<<mem.host_bytes<<"\n";
+#endif
         cerr<<"rank "<<id<<" device bytes "<<mem.bytes<<"\n";
     }
     void select_method(string method,int width){
@@ -565,7 +732,15 @@ struct Rank: t::Linear {
             else draft_weights[k]=mem.weight(v,{(id%2)*(v.n/2),v.n/2,0,v.k});
         }
         model.fc=&draft_weights.at("fc");
-        auto get=[&](string k){return mem.tensor(dr,k);};
+        auto get=[&](string k){
+#ifdef GLIMMER_GGUF
+            if(mapped_tables&&k.find("_codebook")!=string::npos){
+                cerr<<"mapped draft selector "<<k<<" bytes "<<dr.at(k).bytes<<"\n";
+                return mem.table(dr.at(k));
+            }
+#endif
+            return mem.tensor(dr,k);
+        };
         model.hidden_norm=get("hidden_norm.weight");model.norm=get("norm.weight");
         model.selector={get("candidate_selector.hidden_projection.weight"),get("candidate_selector.predecessor_codebook"),get("candidate_selector.successor_codebook")};
         for(int j=0;j<5;++j){
@@ -591,7 +766,10 @@ struct Rank: t::Linear {
 
     void run(l::Job& j,cudaStream_t st,bool draft=false){
 #ifdef GLIMMER_GGUF
-        if(j.w[0].l.ggml)return mem.native->run(j,scratch,size,logits,st);
+        if(j.w[0].l.ggml){
+            mem.stage(j,st);
+            return mem.native->run(j,scratch,size,logits,st);
+        }
 #endif
         j.subgroup=subgroup;
         if(j.head==l::Head::none){
@@ -652,6 +830,15 @@ struct Rank: t::Linear {
         mark("verify");
     }
     void project(t::Op op,int i,int m,int width,t::Workspace& z,cudaStream_t st)override{
+#ifdef GLIMMER_GGUF
+        // Start after the previous host layer releases both slots.
+        // Layer 51 can end early during prefill, so it is never selected.
+        if(overlap_ffn&&op==t::Op::qkvg&&(!i||on_host[i-1])){
+            int j=i;
+            while(j<51&&!on_host[j])j++;
+            if(j<51)mem.prefetch(layers[j].g,layers[j].u,st);
+        }
+#endif
         bool row=op==t::Op::o||op==t::Op::down;
         if(m>128&&profiling)mark(op==t::Op::o?"o":op==t::Op::down?"down":op==t::Op::qkvg?"qkvg":op==t::Op::gate_up?"gate_up":"head");
         if(op==t::Op::head&&skip_head){
@@ -1047,7 +1234,9 @@ struct Session {
     vector<uint16_t> previous_image;
     void run(const Case& test,Options* options=nullptr){
         bool resident=options!=nullptr;
-        const bool extended=ranks.front()->allocation>standard_capacity;
+        const bool extended=bounded_prefix||ranks.front()->allocation>standard_capacity;
+        // The 256K layout has slots 9..16 available after periodic checkpoints.
+        const bool recent=bounded_prefix&&ranks.front()->allocation<=standard_capacity;
         const bool retain=resident&&(!extended||options->reuse);
         const bool drafts=ranks[0]->cache!=nullptr;
         const bool sampling=resident&&options->temperature>0;
@@ -1129,6 +1318,7 @@ struct Session {
                                  r.tree?r.tree->depth:nullptr};
             }
             r.collect_logits=sampling||audit;
+            if(compact_limit)r.set_kv_layout(p+std::max(16,pad)<=compact_limit,cached);
             r.reset(input,test.tokens,test.precision,test.wire,cached,restore_slot);
             r.image_mem.reset();
             r.image=nullptr;
@@ -1140,7 +1330,9 @@ struct Session {
         });
         // Compile only the partitions reachable in the current interval.
         // Shrinking the grid does not change split boundaries or cache indices.
-        int limit=ranks[0]->cfg.bucket;
+        const int max_limit=ranks[0]->cfg.bucket;
+        bool short_kv=compact_limit && p+std::max(16,pad)<=compact_limit;
+        int limit=short_kv?std::min(max_limit,compact_limit):max_limit;
         auto bucket=[&](int need){
             if(!graph||directed||!env("GLIMMER_BUCKETS",1))return limit;
             // Keep the existing 16K-response graph sizes until we actually outgrow them.
@@ -1227,7 +1419,8 @@ struct Session {
                 sync();
                 each([&](Rank& r){capture_prompt(r,i);});
             }
-            const bool skip=i<chunks&&i<early&&(!prune||checkpoints.skip_draft(need,p,batch,d::W,retain));
+            const bool needed_for_history=recent&&retain&&p-need<d::W+9*512+batch;
+            const bool skip=!needed_for_history&&i<chunks&&i<early&&(!prune||checkpoints.skip_draft(need,p,batch,d::W,retain));
             if(skip)draft_skipped+=batch;
             each([&](Rank& r){
                 if(i>=chunks&&i<bulk)r.prefill(256,false,true);
@@ -1239,6 +1432,12 @@ struct Session {
             if(retain&&extended){
                 const int slot=checkpoints.slot(end-width,end,p,checkpoint_width);
                 if(slot>0||(slot==0&&i<bulk))checkpoint(slot,end);
+                else if(recent&&i<bulk){
+                    // One point per 512-row band preceding the last question.
+                    // All local/draft rows of the saved window must be live.
+                    int band=(p-end)/512;
+                    if(band>=1&&band<=8&&(p-end+width)/512!=band)checkpoint(8+band,end);
+                }
             }
             if(i==0||i%8==7){
                 sync();
@@ -1338,6 +1537,12 @@ struct Session {
                 draws_ready+=sampling::page;
             }
             int need=p+int(ids.size())-1+(serial?1:16);
+            if(short_kv && need>compact_limit){
+                // Tree verification may touch all 16 candidate rows. Move
+                // the entire initialized prefix before recapturing the graph.
+                each([&](Rank& r){r.set_kv_layout(false,p+int(ids.size())-1);});
+                short_kv=false;limit=max_limit;
+            }
             if(need>live){
                 live=bucket(need);
                 require(live>=need,"decode capacity");
@@ -1486,6 +1691,19 @@ int main(int argc,char** argv){
             }
             else if(key=="--host-embed")host_embed=true;
 #ifdef GLIMMER_GGUF
+            else if(key=="--host-ffn-layers"||key=="--ffn-cache-until"){
+                require(++i<argc,"missing "+key+" value");
+                char* end=nullptr;
+                long value=std::strtol(argv[i],&end,10);
+                require(end!=argv[i]&&!*end&&value>=0&&value<=INT_MAX,"invalid "+key);
+                if(key=="--host-ffn-layers"){
+                    require(value<=52,"invalid --host-ffn-layers (expected 0 to 52)");
+                    host_ffn_layers=int(value);
+                }else compact_limit=int(value);
+            }
+            else if(key=="--overlap-ffn")overlap_ffn=true;
+            else if(key=="--mapped-draft-tables")mapped_tables=true;
+            else if(key=="--bounded-prefix")bounded_prefix=true;
             else if(key=="--gguf"||key=="--draft-gguf"){
                 require(++i<argc&&std::filesystem::path(argv[i]).extension()==".gguf","expected .gguf path");
                 (key=="--gguf"?gguf_path:draft_path)=argv[i];
@@ -1515,6 +1733,19 @@ int main(int argc,char** argv){
                 (key=="--cvec"?path:key=="--cvec-scale"?scale:layers)=argv[i];
             }else argv[pos++]=argv[i];
         }
+        if(compact_limit){
+            require(host_ffn_layers>0,"--ffn-cache-until requires --host-ffn-layers");
+            require(compact_limit>=8192&&compact_limit<=capacity/2&&compact_limit%512==0,
+                    "invalid --ffn-cache-until (multiple of 512 between 8192 and half the context)");
+        }
+        require(!overlap_ffn||(host_ffn_layers>0&&host_ffn_layers<=51),
+                "--overlap-ffn requires 1 to 51 host FFN layers");
+        require(!mapped_tables||host_ffn_layers,"--mapped-draft-tables requires host FFN layers");
+        if(host_ffn_layers||bounded_prefix)
+            require(serve&&devices==1&&!gguf_path.empty()&&!draft_path.empty()&&!no_draft
+                    &&setting("GLIMMER_KV","int8")=="int8"&&!budget&&!env("GLIMMER_SIM_TP",0),
+                    string(host_ffn_layers?"--host-ffn-layers":"--bounded-prefix")+
+                    " requires CUDA stdio, one GPU, GGUF target and draft, INT8 KV and no VRAM budget");
         require(!(fast_prefill||draft_tree)||(serve&&devices==1&&!gguf_path.empty()&&!draft_path.empty()&&!no_draft
                 &&setting("GLIMMER_KV","int8")=="int8"&&!budget),
                 string(fast_tree_attention?"--fast-tree-attention":adaptive_prefill?"--adaptive-prefill":
@@ -1526,7 +1757,8 @@ int main(int argc,char** argv){
         control.load(path,scale,layers);
         if(serve?argc!=2:(argc!=3&&argc!=8)){
             cerr<<"glimmer_runner MODEL_ROOT PLAN.txt | MODEL_ROOT 1|2|4|hybrid serial|graph|eager a8|mix|qad|a16 fp32|bf16 TOKENS IDS.json\n"
-                <<"glimmer_runner MODEL_ROOT --serve-stdio [--gpus 1|2|4] [--capacity N] [--host-embed] [--serial-sampling] [--draft-pair-scale S] [--fast-prefill] [--adaptive-prefill] [--draft-tree] [--fast-tree-attention]\n"
+                <<"glimmer_runner MODEL_ROOT --serve-stdio [--gpus 1|2|4] [--capacity N] [--host-embed] [--serial-sampling] [--draft-pair-scale S] [--fast-prefill] [--adaptive-prefill] [--draft-tree] [--fast-tree-attention] [--host-ffn-layers N]\n"
+                <<"       [--ffn-cache-until N] [--overlap-ffn] [--mapped-draft-tables] [--bounded-prefix]\n"
                 <<"GGUF: --gguf FILE [--draft-gguf FILE | --no-draft] [--max-ctx N] [--kv-type q4|int8|auto] [--vram-budget 12G]\n"
                 <<"Options: [--cvec FILE.gguf] [--cvec-scale S] [--cvec-layers FIRST:LAST]\n";
             return 2;

@@ -15,6 +15,7 @@ The CUDA launcher uses 256-row prefill blocks by default. In a separate [1M retr
 | Preset | Context slots | Max input with 16,384 reserved for output | Prompt prefix reuse |
 |---|---:|---:|---|
 | `64k` | 65,536 | 49,136 | Yes |
+| `256k` | 262,144 | 245,744 | Yes |
 | `512k` | 524,288 | 507,888 | Yes, with checkpoints |
 | `1m` | 1,048,576 | 1,032,176 | Yes, with checkpoints |
 
@@ -82,6 +83,12 @@ GGUF=/path/to/gsq-rco-gguf
   --gguf "$GGUF/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf" \
   --draft-gguf "$GGUF/dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf" --kv-type int8
 ```
+
+### Larger GGUF weights at 256K on CUDA
+
+The experimental loader also supports Muse files with Q4_K, Q6_K or Q8_0 input embeddings. Try `./muse.sh serve 256k` with the same GGUF options as above. If the weights do not fit, `--host-ffn-layers N` can stream part of the feed-forward weights from RAM. `--ffn-cache-until 131072` lets them use spare GPU memory until the context needs it. Both options are off by default.
+
+On 19 long dialogue questions, IQ3_S answered 16 correctly, as did Q6_K and Q8_0. Both Q5 variants answered 15 correctly. IQ3_S had the most VRAM headroom of the five. [Commands, memory limits and paired results](docs/muse-3090/gguf-256k.md)
 
 ### macOS
 

@@ -1,4 +1,5 @@
 #include "weights.hpp"
+#include "strata/quant/dequant.hpp"
 #include "strata/artifact/gguf_reader.hpp"
 #include <bit>
 #include <cmath>
@@ -84,9 +85,38 @@ void Weights::load_gguf(const filesystem::path& path,bool draft){
     auto mat=[&](string key,string name,int n,int k,bool permute=false){
         const auto& t=find(name+".weight",{uint64_t(k),uint64_t(n)});
         static const set<uint32_t> allowed={8,10,11,12,13,14,16,17,18,19,21,22,23,29,42};
-        expect(name=="token_embd"?t.type==30:allowed.count(t.type)!=0,"matrix type: "+name);
+        bool embed=name=="token_embd";
+        expect(embed?(t.type==30 || t.type==14 || t.type==8 || t.type==12):allowed.count(t.type)!=0,
+               "matrix type: "+name);
         int block,bytes;
         expect(strata::block_geometry(t.type,block,bytes)&&k%256==0,"block: "+name);
+        if(embed && t.type!=30){
+            // Preserve the model's own token table. Only this table enters
+            // the existing BF16 lookup path. All projections stay quantized.
+            const auto type=static_cast<strata::quant::Type>(t.type);
+            const auto* src=file->tensor_data(t);
+            const size_t stride=size_t(k/block)*bytes;
+            auto data=shared_ptr<uint16_t[]>(new uint16_t[size_t(n)*k]);
+            int bad=0;
+            #pragma omp parallel reduction(|:bad)
+            {
+                vector<float> row(k);
+                #pragma omp for schedule(static)
+                for(int i=0;i<n;++i){
+                    if(!strata::quant::dequant_row(type,src+size_t(i)*stride,row.data(),k)){
+                        bad=1;continue;
+                    }
+                    for(int j=0;j<k;++j){
+                        if(!isfinite(row[j]))bad=1;
+                        data[size_t(i)*k+j]=bf16(row[j]);
+                    }
+                }
+            }
+            expect(!bad,"invalid quantized token embeddings");
+            maps.emplace_back(data,reinterpret_cast<const uint8_t*>(data.get()));
+            linear[key]={n,k,maps.back().get(),nullptr,nullptr,30,512,false};
+            return;
+        }
         linear[key]={n,k,file->tensor_data(t),nullptr,nullptr,int(t.type),bytes*(256/block),permute};
     };
     // Small dense draft projections use the existing BF16 selector and convolution kernels.
