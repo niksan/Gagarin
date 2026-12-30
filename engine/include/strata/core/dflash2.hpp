@@ -152,6 +152,8 @@ public:
 
     uint64_t vram_bytes() const { return vram_; }
     int64_t n_draft_vocab() const { return n_dvocab_; }
+    /// True if the target head may be unloaded. The subset may also be shared with MTP.
+    bool has_separate_head() const { return bound_ && dhead_ != nullptr && head_w_ == dhead_; }
     int n_embd() const { return N_; }
     int n_layers() const { return L_; }
     int n_kv_heads() const { return NKV_; }

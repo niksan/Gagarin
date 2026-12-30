@@ -27,6 +27,7 @@
 #include "strata/core/flag_order.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/session.hpp"
+#include "strata/core/verify_head.hpp"
 #ifdef STRATA_WITH_LOOP
 #include "strata/kernels/loop_adapter.hpp"
 #endif
@@ -158,10 +159,11 @@ public:
     /// The sampling the verify window's head applies (temperature / top_p / top_k / seed).  Set per
     /// request; greedy by default.  The sampling itself runs OUTSIDE the captured graph - its
     /// parameters would otherwise be baked forever - so this can change between requests freely.
-    void set_sampling(const strata::kernels::SamplerParams& sp) {
+    void set_sampling(const strata::kernels::SamplerParams& sp, bool logprobs = false) {
         sampling_ = sp;   // row t of a window at pos0 draws Philox(seed, pos0 + t): see run()
+        logprobs_ = logprobs;
         sampling_.logit_bias = logit_bias_host_.empty() ? nullptr : logit_bias_device_;
-        if (next_) next_->set_sampling(sp);
+        if (next_) next_->set_sampling(sp, logprobs);
     }
     // One request's fixed vocabulary bias. Empty clears it; copied only when changed, on the final stage's device.
     bool set_logit_bias(const std::vector<float>& bias, std::string& err);
@@ -522,7 +524,7 @@ public:
 
 private:
     RemoteExpertOpt* remote_opt_ = nullptr;
-    bool capture(int T, std::string& err);
+    bool capture(int T, std::string& err, bool pipeline = false);
     // batch windows (see init_slots)
     std::vector<SessionState*> slots_;
     bool batch_rec_ = false;               ///< record_window is capturing a batch window
@@ -533,7 +535,11 @@ private:
     bool batch_commit_need_sync_ = false;  ///< true when commit_bm_ was actually launched (not self-committed)
     std::chrono::steady_clock::time_point batch_commit_t0_{};
     std::map<std::vector<int>, cudaGraphExec_t> exec_bm_, commit_bm_;   ///< full row layout avoids slot-ID collisions
-    std::map<std::vector<int>, uint64_t> bm_used_;   ///< last use of each captured layout (LRU)
+    struct BatchGraphState {
+        uint64_t used = 0;
+        VerifyWindowState window = {};
+    };
+    std::map<std::vector<int>, BatchGraphState> bm_used_;   ///< layout's LRU stamp and captured head
     uint64_t bm_tick_ = 0;
     uint64_t bm_adopted_ = 0;               ///< batch window graphs taken over by adopt_batch_graph
     size_t batch_graph_limit_ = 0;         ///< 0: keep every captured batch graph (0.1.39); N: LRU-evict beyond N layouts
@@ -579,7 +585,7 @@ private:
     float* tail_snap_b_ = nullptr;         ///< per (slot, QSA layer) indexer tail snapshot
     void* arena_b_ = nullptr;
     int64_t last_pos_b_[strata::kernels::kWindowMaxT] = {};
-    bool capture_batch(const int* rows, int S, int hbase, std::string& err);
+    bool capture_batch(const int* rows, int S, int hbase, VerifyWindowState& state, std::string& err);
     // STRATA_PIPED_MTP (init_deferred_commit): the saved rows, laid out as the window scratch (global layer index) with
     // dc_rows_ rows per layer instead of max_t_; the slots' accepted prefixes (mapped and device, 2 + max_t_ per slot)
     int dc_rows_ = 0;
@@ -654,6 +660,7 @@ private:
     int32_t* d_spec_ = nullptr;          ///< device: kVerifyMaxT draft ids, then kVerifyMaxT q rows
     int hist_len_ = 0;
     bool head_sampling_ = true;          ///< set_head_sampling
+    bool logprobs_ = false;              ///< request needs full logits even for greedy decoding
 #if defined(STRATA_GPU_METAL)
     void* metal_ = nullptr;              ///< the Metal decode window (metal/src/engine/window.cpp): init/run/commit go there
 #endif
@@ -675,8 +682,7 @@ private:
     bool device_plan_ = false;            ///< E-6: resident-only layers planned on the device (STRATA_VERIFY_DEVICE_PLAN)
     bool device_hits_ = false;            ///< STRATA_VERIFY_DEVICE_HITS: partial-VRAM hit groups planned on the device
     bool no_pcie_share_ = false;          ///< set_no_pcie_share: --pcie-frac 0 without dynamic PCIe staging
-    bool head_bitplane_used_ = false;     ///< captured graph ran vhead_bitplane_argmax directly into m_out_ (head_logits_ lazy)
-    void ensure_head_logits(int T);       ///< materialize full head_logits_ from head_mixed_ on demand when head_bitplane_used_
+    mutable VerifyHeadReplay head_replay_;
     uint32_t* skip_ = nullptr;            ///< E-6: per group, the ring whose plan the device built (0: the host's)
     unsigned* qcnt_ = nullptr;             ///< S26 STRATA_QFUSE: the HC read's q8_1 group counters (n_embd / 32)
     unsigned long long* slot_off_d_ = nullptr;   ///< E-6: the slot offsets on the device
@@ -708,8 +714,8 @@ private:
     struct CycGraphs {
         cudaGraphExec_t exec[2][strata::kernels::kVerifyLongT + 1] = {};
         cudaGraphExec_t exec_nr[2][strata::kernels::kVerifyLongT + 1] = {};
-        bool launched[2][strata::kernels::kVerifyLongT + 1] = {};
-        bool launched_nr[2][strata::kernels::kVerifyLongT + 1] = {};
+        VerifyWindowState state[2][strata::kernels::kVerifyLongT + 1] = {};
+        VerifyWindowState state_nr[2][strata::kernels::kVerifyLongT + 1] = {};
     };
     std::vector<strata::kernels::LoopVisit> cyc_visits_;
     std::vector<float*> cyc_out_;
@@ -740,7 +746,7 @@ private:
     bool staged_ = false;
     bool copy_used_ = false;
     bool capture_commit(std::string& err);
-    bool record_window(int T, cudaStream_t cs, std::string& err);
+    bool record_window(int T, cudaStream_t cs, bool need_logits, VerifyWindowState& state, std::string& err);
     // #649: STRATA_VERIFY_TRACE=1 - a host event ring (trace_ev) and GPU breadcrumbs: the profiler's stamp points,
     // per layer and token group, written to mapped memory (null when the trace is off)
     void trace_ev(const char* what, int64_t step, int64_t layer, int64_t aux) const;
@@ -788,7 +794,7 @@ private:
     // (per window size T = 1..kVerifyLongT: a solo window is at most 8 rows (16 with --lookup-max-t), but a merge window of a wide batch is not)
     cudaGraphExec_t exec_[2][strata::kernels::kVerifyLongT + 1] = {};
     cudaGraphExec_t exec_nr_[2][strata::kernels::kVerifyLongT + 1] = {};   // #871: the doorbell variant of a stage that is all-resident otherwise
-    bool launched_[2][strata::kernels::kVerifyLongT + 1] = {}, launched_nr_[2][strata::kernels::kVerifyLongT + 1] = {};   ///< this graph has been launched once (early_ple_flag: a cold first launch raises the PLE flag first)
+    VerifyWindowState state_[2][strata::kernels::kVerifyLongT + 1] = {}, state_nr_[2][strata::kernels::kVerifyLongT + 1] = {};
     int sel_long_ = 0;
     // fork 34a35db (STRATA_SIDE_MIXER=1): the GDN gates and the QSA indexer on a branch of the window's graph beside the
     // mixer's projections, joined before the recurrence / the attention

@@ -147,6 +147,7 @@
 #include "strata/program/prefill_plan.hpp"
 #include "strata/program/draft_kv_plan.hpp"
 #include "strata/program/message_boundary.hpp"
+#include "strata/program/root_boundary.hpp"
 #include "strata/program/reply_branch.hpp"
 #include "strata/spec/draft_policy.hpp"
 #include "strata/spec/draft_vocab.hpp"
@@ -1173,6 +1174,7 @@ struct Options {
     /// --serve: a prompt read from token 0 is also checkpointed at its first turn boundary - the end of the system
     /// prompt, which every chat of the same client shares - when that is at least N tokens (0 = never)
     int64_t prompt_cache_root = 2048;
+    bool prompt_cache_root_set = false;
     /// --serve: the token that opens a chat turn (<|im_start|>).  The last one in a prompt is where the chat's
     /// history ends and the new assistant turn begins, which is the checkpoint the next request can reuse.
     int64_t turn_token = 248045;
@@ -1391,6 +1393,11 @@ void usage() {
                  "                       (stage 0 runs the next window while stage 1 verifies this one); docs/MULTI_GPU.md\n"
                  "  --trim-stage-weights a layer split (the default): each GPU loads only its own layers' dense weights\n"
                  "  --prompt-cache-every N  --serve: also checkpoint every N fresh prompt tokens (default 16384, 0 = off)\n"
+                 "  --prompt-cache-root N  --serve: minimum first-turn length for a checkpoint (default 2048, 0 = off)\n"
+#ifdef STRATA_Q4_OPT
+                 "                       On Qwen4 CUDA, setting N explicitly also keeps a repeated system prompt after\n"
+                 "                       the template header if it adds at least N tokens (STRATA_Q4_OPT=0 disables this).\n"
+#endif
                  "  --prompt-cache-tail  --serve, single GPU: one extra checkpoint near the prompt's end, at an existing\n"
                  "                       chunk boundary (default off; requires --prompt-cache and --prompt-cache-every > 0)\n"
                  "  --prompt-cache-spread  --serve: keep the checkpoints spread back from the conversation's end (dense\n"
@@ -1487,7 +1494,7 @@ void usage() {
                  "  --deterministic      (or STRATA_DETERMINISTIC=1; off by default) the same prompt and settings give the\n"
                  "                       same answer on every run: every missed expert is computed on the GPU (--pcie-frac 1\n"
                  "                       when you give none) and the prompt does not use CPU experts\n"
-                 "                       (STRATA_PREFILL_CPU_SHARE=0). Decode about 3% slower with the model mostly cached\n"
+                 "                       (STRATA_PREFILL_CPU_SHARE=0). Decode about 3%% slower with the model mostly cached\n"
                  "  --gpu-stages         R0.9: capture the layer as three graphs (mixer / ffn+router / post)\n"
                  "                       and time them from OUTSIDE the capture.  The per-stage table on the\n"
                  "                       real graph that --stage-timing cannot give.  Prints and exits.\n"
@@ -4319,7 +4326,10 @@ int main(int argc, char** argv) {
         else if (a == "--prompt-cache-tail") o.prompt_cache_tail = true;
         else if (a == "--prompt-cache-spread") o.prompt_cache_spread = true;
         else if (a == "--prompt-cache-every") o.prompt_cache_every = std::max(0LL, std::atoll(next("--prompt-cache-every")));
-        else if (a == "--prompt-cache-root") o.prompt_cache_root = std::max(0LL, std::atoll(next("--prompt-cache-root")));
+        else if (a == "--prompt-cache-root") {
+            o.prompt_cache_root = std::max(0LL, std::atoll(next("--prompt-cache-root")));
+            o.prompt_cache_root_set = true;
+        }
         else if (a == "--turn-token") o.turn_token = std::atoll(next("--turn-token"));
         else if (a == "--tail-role-token") o.tail_role_token = std::atoll(next("--tail-role-token"));
         else if (a == "--short-read") { o.short_read = std::max(0LL, std::atoll(next("--short-read"))); o.short_read_set = true; }
@@ -9034,12 +9044,11 @@ int main(int argc, char** argv) {
     }
     bool prefill_head_alias_bound = false;
     bool prefill_head_alias_df2_bound = false;
-    const void* prefill_head_alias_at = nullptr;   // where the head came back the first time (or after the last move, #5188)
-    const void* prefill_head_alias_scratch = nullptr;   // and its scratch
+    strata::core::VerifyHeadBuffers prefill_head_buffers;
     if (o.prefill_head_alias) {
         const bool df2_alias_ok =
 #if defined(STRATA_HAVE_DFLASH2)
-            use_df2 && !df2_vocab_path().empty();
+            use_df2 && !strata::core::Dflash2Drafter::head_native() && !df2_vocab_path().empty();
 #else
             false;
 #endif
@@ -9049,7 +9058,7 @@ int main(int argc, char** argv) {
                         : o.pipeline_windows > 0 ? "it does not support --pipeline-windows"
                         : o.short_read > 0 ? "it needs --short-read 0"
                         : o.expert_cache != 1 && o.expert_cache >= 0 ? "it needs --expert-cache 1 or auto"
-                        : (o.mtp.empty() && !df2_alias_ok) ? "it needs --mtp or --draft dflash2 with --mtp-draft-vocab"
+                        : (o.mtp.empty() && !df2_alias_ok) ? "it needs --mtp or a separate DFlash2 head (--mtp-draft-vocab, STRATA_DF2_HEAD unset)"
                         : !native_head.loaded() ? "it needs the native output head"
                         : nullptr;
         if (why != nullptr) {
@@ -9065,6 +9074,12 @@ int main(int argc, char** argv) {
             df2_offer_head();
             if (!df2.bind(wt, &native_head, df2_vocab_path(), err, -1)) {
                 std::fprintf(stderr, "strata generate: --prefill-head-alias (dflash2): %s\n", err.c_str());
+                return 1;
+            }
+            // A missing or unreadable subset makes bind() use the target head,
+            // whose weights are about to be released as prompt workspace.
+            if (!df2.has_separate_head()) {
+                std::fprintf(stderr, "strata generate: --prefill-head-alias needs a valid DFlash2 vocabulary subset\n");
                 return 1;
             }
             prefill_head_alias_df2_bound = true;
@@ -9862,8 +9877,11 @@ int main(int argc, char** argv) {
             (int64_t) free_b, reserve, blob, min_slots, late_mib);
         post_cache_late_b = auto_slots.late_priced ? (late_mib << 20) : 0;
         post_cache_extra_b = (prefill_mib << 20) + mtp_bind + post_cache_late_b;
-        int64_t slots = auto_slots.slots;
-        if (!profile.empty()) slots = std::min<int64_t>(slots, (int64_t) profile.size());
+        // Even without a profile there is at most one cacheable expert per (layer, expert) pair.
+        const auto cap_slots = [&](int64_t count) {
+            return strata::core::cap_auto_cache_slots(count, (int64_t) profile.size(), g.n_layers * g.n_expert);
+        };
+        int64_t slots = cap_slots(auto_slots.slots);
 #if defined(STRATA_GPU_METAL)
         // Metal: the decode window reads its experts from its own arena (metal/src/engine/window.cpp), and the device copies the shared host
         // code makes - this cache included - are given back before the arena is sized.  An auto cache of everything that is "free" (14.56 GiB on
@@ -9877,7 +9895,7 @@ int main(int argc, char** argv) {
             slots = kMetalAutoCacheSlots;
         }
 #endif
-        o.expert_cache = (int) std::max<int64_t>(slots, 0);
+        o.expert_cache = (int) slots;
         std::string late_note = auto_slots.late_priced
             ? (", +" + std::to_string(late_mib) + " MiB for what is allocated after the cache") : std::string();
         std::fprintf(stderr, "strata generate: expert cache auto: %.2f GiB free, %d MiB reserved (+%lld MiB for the "
@@ -9919,9 +9937,7 @@ int main(int argc, char** argv) {
                 min_slots = tight_min;
                 g_lend_keep = kTightKeep;
                 auto_slots = strata::core::auto_cache_slots((int64_t) free_b, reserve, blob, min_slots, strata::qwen_defaults_026() ? 0 : strata::core::kLateAllocMib);
-                int64_t s3 = auto_slots.slots;
-                if (!profile.empty()) s3 = std::min<int64_t>(s3, (int64_t) profile.size());
-                o.expert_cache = (int) std::max<int64_t>(s3, 0);
+                o.expert_cache = (int) cap_slots(auto_slots.slots);
             }
         }
         // #496: the verify window cannot start without a cache (#174), and a cache too small to lend the prompt path
@@ -9940,8 +9956,7 @@ int main(int argc, char** argv) {
             const int64_t fit_mib = ((int64_t) free_b - mtp_bind - pipe_first - min_slots * blob) / (1 << 20) - prefill_mib;
             if (fit_mib >= kSmallReserveMib) {
                 const int r = (int) std::min<int64_t>(fit_mib, o.vram_reserve_mib);
-                int64_t s2 = ((int64_t) free_b - ((((int64_t) r + prefill_mib) << 20) + mtp_bind + pipe_first)) / blob;
-                if (!profile.empty()) s2 = std::min<int64_t>(s2, (int64_t) profile.size());
+                const int64_t s2 = cap_slots(((int64_t) free_b - ((((int64_t) r + prefill_mib) << 20) + mtp_bind + pipe_first)) / blob);
                 std::fprintf(stderr, "strata generate: expert cache auto: the %d MiB reserve leaves too few slots on "
                                      "this card (a working cache needs %lld): a %d MiB reserve instead -> %lld slots\n",
                              o.vram_reserve_mib, (long long) min_slots, r, (long long) s2);
@@ -9963,7 +9978,7 @@ int main(int argc, char** argv) {
                 const int64_t own = ((int64_t) strata::prefill::Prefill::bytes_needed_owned(g, ss, c, srcp != nullptr) >> 20) + 64;
                 const int64_t late = strata::qwen_defaults_026() ? 0 : (int64_t) strata::core::kLateAllocMib;
                 const int64_t room = (int64_t) free_b - mtp_bind - pipe_first - ((own + late + kSpillFloorMib) << 20);
-                const int64_t s = room > 0 ? std::min<int64_t>(room / blob, (int64_t) profile.size()) : 0;
+                const int64_t s = room > 0 ? cap_slots(room / blob) : 0;
                 if (s >= 64 || (s >= 1 && pick_slots < 64)) { pick_chunk = c; pick_slots = s; pick_own = own; pick_late = late; }
                 if (s >= 64) break;
             }
@@ -9990,19 +10005,17 @@ int main(int argc, char** argv) {
             if (native_head.to_host(herr)) {
                 free_b = strata::core::device_free_bytes();
                 strata::core::AutoCacheSlots a2 = strata::core::auto_cache_slots((int64_t) free_b, reserve, blob, min_slots, strata::qwen_defaults_026() ? 0 : strata::core::kLateAllocMib);
-                int64_t s4 = a2.slots;
-                if (!profile.empty()) s4 = std::min<int64_t>(s4, (int64_t) profile.size());
+                int64_t s4 = cap_slots(a2.slots);
                 if (s4 < min_slots && o.vram_reserve_mib > kSmallReserveMib) {   // the reserve lowered for the smaller cache, as above
                     const int64_t fit_mib = ((int64_t) free_b - mtp_bind - pipe_first - min_slots * blob) / (1 << 20) - prefill_mib;
                     if (fit_mib >= kSmallReserveMib) {
                         const int r = (int) std::min<int64_t>(fit_mib, o.vram_reserve_mib);
-                        s4 = ((int64_t) free_b - ((((int64_t) r + prefill_mib) << 20) + mtp_bind + pipe_first)) / blob;
-                        if (!profile.empty()) s4 = std::min<int64_t>(s4, (int64_t) profile.size());
+                        s4 = cap_slots(((int64_t) free_b - ((((int64_t) r + prefill_mib) << 20) + mtp_bind + pipe_first)) / blob);
                         o.vram_reserve_mib = r;
                         reserve_adapted = true;
                     }
                 }
-                o.expert_cache = (int) std::max<int64_t>(s4, 0);
+                o.expert_cache = (int) s4;
                 std::fprintf(stderr, "strata generate: short of GPU memory: the cache had no room, so the output head (%llu MiB) moves to pinned host memory and is read over PCIe for "
                                      "every logits row: decode is slower; the cache is now %d slots\n", (unsigned long long) (native_head.weight_bytes() >> 20), o.expert_cache);
             } else {
@@ -10082,7 +10095,6 @@ int main(int argc, char** argv) {
     uint64_t per_layer_bytes = 0;
     if (native_pack && o.expert_cache > 0 && o.expert_cache_per_layer) {
         const size_t free_b = strata::core::device_free_bytes();   // the same reading the shared-cache sizing uses
-        const auto& lay = strata::kernels::cpu::expert_layout();
         const int asked = o.expert_cache;
         const uint64_t budget = (uint64_t) asked * nibble_max_slot_bytes();
         size_t free_room = free_b > ((size_t) o.vram_reserve_mib << 20) ? free_b - ((size_t) o.vram_reserve_mib << 20) : 0;
@@ -10108,7 +10120,6 @@ int main(int argc, char** argv) {
     } else if (native_pack && o.expert_cache > 0 && !profile.empty()) {
         size_t free_b = 0, total_b = 0;
         free_b = strata::core::device_free_bytes(); (void) total_b;
-        const auto& lay = strata::kernels::cpu::expert_layout();
         // what the uniform sizing granted, in the 256-byte slots the loop below counts: the blob formats of 1280 / 2560
         // rows are whole multiples of 256 already; an NVFP4 blob's 16-byte scale tail is not, and the unrounded budget
         // held one slot fewer than asked (--expert-cache 1: none)
@@ -10242,7 +10253,6 @@ int main(int argc, char** argv) {
             if (keep_bytes <= 0) { o.expert_cache = 0; sized_slots.clear(); return false; }
             if (per_layer_bytes > 0) {
                 // Cutting the list short would put one layer's blob in the next layer's range.
-                const auto& lay = strata::kernels::cpu::expert_layout();
                 int64_t q = keep_bytes / (int64_t) per_layer_bytes;
                 if (q > g.n_expert) q = g.n_expert;
                 sized_slots.clear();
@@ -14616,6 +14626,9 @@ int main(int argc, char** argv) {
         // checkpoint frees nothing at the next prune, so every save would fault in fresh pages (17 -> 40-60 ms)
         CheckpointPool ckpt_pool(ckpt_pool_env() || slot_ckpt_move_env(), ckpt_pool_cap_env());
         uint64_t check_clock = 0;   // the checkpoints' LRU clock; creation and every use advance it
+        const bool follow_system = o.prompt_cache_root_set && strata::core::q4_opt_enabled();
+        strata::program::SeenPrefixes seen_systems;
+        int64_t system_len = -1;   // the system prompt following the template header
         int64_t tail_ckpt_len = -1;   // --prompt-cache-tail: the length of the one tail checkpoint alive (-1 = none)
         // --prefill-pipe: the plan of the prompt segment being read (read_part sets it around its runs), for the
         // checkpoints taken inside it
@@ -15555,14 +15568,15 @@ int main(int argc, char** argv) {
                 // the tail checkpoint serves only a branch of the last request: it leaves before a periodic one
                 std::unique_ptr<bool[]> tail_flags(new bool[is_tail.size()]);
                 for (size_t i = 0; i < is_tail.size(); ++i) tail_flags[i] = is_tail[i] != 0;
-                // the pin=N prefix is never the victim (flags only when one is pinned: nothing changes without)
+                // Honor the explicit pin first, then protect the system checkpoint if there is room.
                 std::unique_ptr<bool[]> pin_flags;
-                for (const ConvCheckpoint& k : checks)
-                    if (k.pinned) {
-                        pin_flags.reset(new bool[checks.size()]);
-                        for (size_t i = 0; i < checks.size(); ++i) pin_flags[i] = checks[i].pinned;
-                        break;
-                    }
+                const bool any_pin = std::any_of(checks.begin(), checks.end(), [](const auto& k) { return k.pinned; });
+                const bool keep_system = strata::program::keep_system_checkpoint(o.prompt_cache, system_len, any_pin);
+                if (any_pin || keep_system) {
+                    pin_flags.reset(new bool[checks.size()]);
+                    for (size_t i = 0; i < checks.size(); ++i)
+                        pin_flags[i] = checks[i].pinned || (keep_system && int64_t(checks[i].ids.size()) == system_len);
+                }
                 std::vector<int64_t> lens;
                 for (const ConvCheckpoint& k : checks) lens.push_back((int64_t) k.ids.size());
                 const size_t victim = o.prompt_cache_spread
@@ -17662,8 +17676,9 @@ int main(int argc, char** argv) {
             // the slot's tokens only up to there - the slot's K/V up to it plus this state continue from it
             std::vector<ConvCheckpoint> checks;
             // a prompt read that gave way to a waiting request (BYIELD): `ids` is the part read so far, and the same
-            // request continues from it (the read goes on with the same chunks; `from0`: it had started at token 0)
-            bool partial = false, partial_from0 = false;
+            // request continues from it using the same chunks and the original starting point.
+            bool partial = false;
+            int64_t partial_from = -1;
             // #879: it was running when non-finite logits dropped the cached state; its state may have started from
             // that state (a checkpoint, a parked conversation), so it is not kept as a cache when it ends
             bool tainted = false;
@@ -19458,7 +19473,7 @@ int main(int argc, char** argv) {
             // every slot done: the last commits have run before anything reads a slot (between windows nothing does)
             if (pmtp && !pipe_inflight() && !batch_on() && !pmtp_settle()) return false;
             if (!pipe_inflight() && !batch_on() && bt_windows > 0) {   // all idle: the timing line, as batch_step
-                const double w = (double) bt_windows, wall = std::chrono::duration<double, std::milli>(Clock::now() - bt_start).count();
+                const double wall = std::chrono::duration<double, std::milli>(Clock::now() - bt_start).count();
                 p4.span_end(wall);
                 pc.flush(wall, pc_ex());
                 char pa_txt[224] = "";
@@ -20331,20 +20346,15 @@ int main(int argc, char** argv) {
                 // the verify windows' captured graphs read the head (and its scratch) at the address of their capture.
                 // #5188: on an 8 GB card the head came back elsewhere at every second request and the engine stopped; the
                 // window graphs are dropped instead, and each size captures again at its next window
-                if (prefill_head_alias_at == nullptr) {
-                    prefill_head_alias_at = native_head.weights();
-                    prefill_head_alias_scratch = native_head.scratch();
-                }
-                if (native_head.weights() != prefill_head_alias_at || native_head.scratch() != prefill_head_alias_scratch) {
+                if (prefill_head_buffers.invalidate_on_restore(native_head.weights(), native_head.scratch(),
+                                                               native_head.bitplane() != nullptr)) {
                     int dropped = 0;
                     if (!ver.drop_window_graphs(dropped, err)) {
-                        std::printf("ERR --prefill-head-alias: the output head came back at another address and the "
-                                    "captured verify graphs could not be dropped: %s\n", err.c_str());
+                        std::printf("ERR --prefill-head-alias: could not drop graphs using the previous head buffers: %s\n",
+                                    err.c_str());
                         return 1;
                     }
-                    prefill_head_alias_at = native_head.weights();
-                    prefill_head_alias_scratch = native_head.scratch();
-                    std::fprintf(stderr, "strata serve: --prefill-head-alias: the output head came back at another address: "
+                    std::fprintf(stderr, "strata serve: --prefill-head-alias: output head buffers replaced: "
                                          "%d window graphs dropped, each is captured again at its next window\n", dropped);
                 }
                 std::fprintf(stderr, "strata serve: --prefill-head-alias: output head restored in %.1f ms before decode\n",
@@ -20394,6 +20404,7 @@ int main(int argc, char** argv) {
             // conversation and every idle batch slot go, and this prompt is read from token 0 (resume == 0 below)
             if (nan_flush) {
                 nan_flush = false;
+                seen_systems = {};   // a retry should not count as a second use
                 if (nf_prompt_windows) {
                     nf_prompt_windows = false;
                     short_read_off_once = o.short_read > 0;
@@ -20470,7 +20481,7 @@ int main(int argc, char** argv) {
             // hold its prompt; the groups have finished before a request is read)
             int slot_source = -1;
             int64_t slot_tokens = 0;
-            bool resumed_from0 = false;   // a prompt read parked in a slot (BYIELD) that had started at token 0
+            int64_t resumed_from = -1;   // original start of a prompt read parked in a slot (BYIELD)
             // --prefill-pipe: the plan of the segment a read goes on in (a BYIELD park, a periodic checkpoint), and
             // where it goes on; read_part reads the rest of that segment in its chunks
             ConvCheckpoint::PromptPlan resume_plan;
@@ -21076,7 +21087,7 @@ int main(int argc, char** argv) {
                     // a read that gave way, the same request again (into its own slot): on with it - its segments and
                     // checkpoints as if it had not stopped
                     if (slot_ck == nullptr && bs[(size_t) slot_source].partial && admit_slot == slot_source) {
-                        resumed_from0 = bs[(size_t) slot_source].partial_from0;
+                        resumed_from = bs[(size_t) slot_source].partial_from;
                         resume_plan = bs[(size_t) slot_source].partial_plan;
                         resume_plan_at = slot_tokens;
                         resume_plan_end = resume_plan.to;
@@ -22384,7 +22395,7 @@ int main(int argc, char** argv) {
                         sl.ids = std::move(pre);
                         sl.cached = true;
                         sl.partial = true;
-                        sl.partial_from0 = read_from == 0 || resumed_from0;
+                        sl.partial_from = resumed_from >= 0 ? resumed_from : read_from;
                         if (planned) sl.partial_plan = plan;   // the resend reads the rest in these chunks
                         sl.cvec = cvec_cached;
                         for (const ConvCheckpoint& c : checks)   // the root / periodic checkpoints of this read
@@ -22824,8 +22835,8 @@ int main(int argc, char** argv) {
                 std::printf("ERR %s\n", err.c_str());
                 return 1;
             }
-            ver.set_sampling(req_sp);
-            if (pipe) ver_b.set_sampling(req_sp);   // (reaches the later stage's odd verifier)
+            ver.set_sampling(req_sp, req_logprobs >= 0);
+            if (pipe) ver_b.set_sampling(req_sp, req_logprobs >= 0);   // (reaches the later stage's odd verifier)
             if (use_mtp) mtp.set_draft_sampling(req_sp);   // STRATA_SPEC_COUPLED=1: sampled drafts (a no-op otherwise)
             const bool gated_proposal = use_mtp && mtp.prob() && strata::core::spec_gate_pick() &&
                 gated_proposal_usable(o.pipeline_windows < 2 && o.batch == 0 && n_stages == 1 && !multi_gpu && drive.d.remote_count == 0,
@@ -22884,13 +22895,17 @@ int main(int argc, char** argv) {
             // is cheaper to read again than the extra part costs (~0.3 s).
             const int64_t last_turn = turn_at;   // ckpt=0 drops the split there, the root is still looked for before it
             if (!req_ckpt) turn_at = -1;
-            int64_t root_at = -1;
-            if (o.prompt_cache > 0 && o.turn_token >= 0 && o.prompt_cache_root > 0 && (read_from == 0 || resumed_from0))
-                for (int64_t i = 1; i < last_turn; ++i)
-                    if (ids[(size_t) i] == o.turn_token) {
-                        if (i >= o.prompt_cache_root) root_at = i;
-                        break;
-                    }
+            // Qwen4 can open with two system turns (template header, client prompt). Only pay for
+            // the extra split after a repeat. A BYIELD continuation belongs to the same request.
+            const auto roots = strata::program::root_checkpoint_boundaries(
+                ids, last_turn, o.turn_token, o.prompt_cache_root,
+                resumed_from >= 0 ? resumed_from : read_from, follow_system);
+            const int64_t root_at = roots.first;
+            system_len = roots.system_run;
+            if (system_len > 0 && read_from == system_len) seen_systems.used(ids, system_len);
+            const int64_t system_at = roots.system_end > 0 && reread_to <= 0 &&
+                                      seen_systems.split(ids, roots.system_end, resumed_from >= 0)
+                                          ? roots.system_end : -1;
             static const bool message_checkpoint = [] {
                 const char* e = std::getenv("STRATA_CACHE_MESSAGE_BOUNDARY");
                 return e != nullptr && std::atoi(e) != 0;
@@ -22923,10 +22938,13 @@ int main(int argc, char** argv) {
                                  "%lld)\n", (long long) req_pin, (long long) read_from);
             }
             std::vector<int64_t> cuts = {reread_to, root_at, message_at, turn_at, n - 1};
-            if (pin_at >= 0) {
-                cuts.push_back(pin_at);
+            if (pin_at >= 0) cuts.push_back(pin_at);
+            if (system_at >= 0) cuts.push_back(system_at);
+            if (pin_at >= 0 || system_at >= 0)
                 std::sort(cuts.begin(), cuts.end());   // the skipped -1s first, n - 1 still last
-            }
+            auto durable_cut = [&](int64_t to) {
+                return to == turn_at || to == root_at || to == system_at || to == pin_at;
+            };
             int64_t at = read_from;
             // STRATA_ADMIT_MERGE_FIRST: the last part, when it goes through the windows, leaves its last tokens (up to
             // max_t with the last prompt token) to the first window, which starts at merge_at (-1: the first window
@@ -22937,7 +22955,7 @@ int main(int argc, char** argv) {
             auto merge_from = [&](int64_t a0, int64_t to) -> int64_t {
                 if (!admit_merge_first_env() || admit_slot < 0 || max_new != 1 || batch_mtp || pipe) return -1;
                 if (hist_n > 0 && !pen_prompt) return -1;   // #4590: the merged window's prompt rows would join the reply-only penalty window
-                if (to != n - 1 || to == turn_at || to == root_at || to == message_at || to == pin_at) return -1;
+                if (to != n - 1 || durable_cut(to) || to == message_at) return -1;
                 if (!req_imgs.empty() || kvg.on || peer.valid() || remote_caches || remote_opt || fs_swap) return -1;
                 if (std::getenv("STRATA_LOGPOS") != nullptr) return -1;
                 if (host_res.empty() || !pending.empty() ||
@@ -23010,8 +23028,8 @@ int main(int argc, char** argv) {
                     break;
                 }
                 at = to;
-                if ((to == turn_at || to == root_at || to == message_at || to == pin_at) &&
-                    !checkpoint_at(to, nullptr, to == message_at && to != turn_at && to != root_at && to != pin_at)) {   // the tail kind leaves first
+                if ((durable_cut(to) || to == message_at) &&
+                    !checkpoint_at(to, nullptr, !durable_cut(to))) {   // a message-only checkpoint leaves first
                     if (!ckpt_why.empty() || !checkpoint_failure_is_survivable()) {   // #3350: only an unwell GPU ends the request
                         std::printf("ERR saving a conversation checkpoint failed%s\n", ckpt_why.c_str());
                         return 1;
@@ -25339,19 +25357,24 @@ int main(int argc, char** argv) {
                                          "pool + plan %.3f ms, host staging %.3f ms, commit %.3f ms\n", st,
                                  (long long) v.windows, v.ms_wait / w, v.ms_pool / w, v.ms_host / w, v.ms_commit / w);
                 }
-            if (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1) {
+            if (ss.qsa_states != nullptr && ss.qsa_alloc > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1) {
                 // KV streaming, cumulative over the process: blocks the selections named vs blocks read from RAM
                 // (this device's owned ordinals; a split's other stages hold theirs)
+                const auto shape = strata::core::qsa_shapes(g);
                 uint64_t miss = 0, look = 0;
+                double ram_bytes = 0;
                 bool over = false;
                 for (int64_t j = 0; j < ss.qsa_alloc; ++j) {
-                    const strata::kernels::KvStreamCounters c =
-                        strata::kernels::kv_stream_counters(ss.qsa_states[ss.qsa_ord0 + j].map);
+                    const auto& layer = ss.qsa_states[ss.qsa_ord0 + j];
+                    if (layer.kv_mode != 1 || layer.map.ctl == nullptr) continue;
+                    const auto c = strata::kernels::kv_stream_counters(layer.map);
+                    const auto bytes = strata::kernels::kv_block_bytes(shape, strata::core::qsa_kv_format(layer));
+                    ram_bytes += (double) c.misses * (double) bytes;
                     miss += c.misses; look += c.lookups; over = over || c.overflow;
                 }
                 std::fprintf(stderr, "strata serve: KV streaming: %.2f%% of %llu block reads hit VRAM, %.1f MiB read "
-                                     "from RAM%s\n", look ? 100.0 * (double) (look - miss) / (double) look : 100.0,
-                             (unsigned long long) look, (double) miss * 4224.0 / 1048576.0,
+                                     "from RAM%s\n", look ? 100.0 * (double) (look - std::min(look, miss)) / (double) look : 100.0,
+                             (unsigned long long) look, ram_bytes / 1048576.0,
                              over ? " - OVERFLOW (too few resident cells)" : "");
             }
             if (sfx_windows > 0)

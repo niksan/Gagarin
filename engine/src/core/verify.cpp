@@ -1259,7 +1259,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             tap_req_.erase(std::unique(tap_req_.begin(), tap_req_.end()), tap_req_.end());
             if (lb_ == 0 && !tap_req_.empty()) tap_split_path = tap_path;
             if (lb_ == 0 && tap_req_.empty())
-                std::fprintf(stderr, "strata: STRATA_TAP_FILE ignored: STRATA_TAP_LAYERS names no layer in 0..%d\n", g.n_layers - 2);
+                std::fprintf(stderr, "strata: STRATA_TAP_FILE ignored: STRATA_TAP_LAYERS names no layer in 0..%lld\n",
+                             (long long) (g.n_layers - 2));
         } else if (tap_path != nullptr && lb_ == 0) {
             std::fprintf(stderr, "strata: STRATA_TAP_FILE ignored: the drafter owns this layer split's taps\n");
         }
@@ -1670,13 +1671,13 @@ void Verifier::cyc_select(int visit) {
     CycGraphs& out = cyc_graphs_[(size_t) cyc_loaded_];
     std::memcpy(out.exec, exec_, sizeof exec_);
     std::memcpy(out.exec_nr, exec_nr_, sizeof exec_nr_);
-    std::memcpy(out.launched, launched_, sizeof launched_);
-    std::memcpy(out.launched_nr, launched_nr_, sizeof launched_nr_);
+    std::memcpy(out.state, state_, sizeof state_);
+    std::memcpy(out.state_nr, state_nr_, sizeof state_nr_);
     const CycGraphs& in = cyc_graphs_[(size_t) visit];
     std::memcpy(exec_, in.exec, sizeof exec_);
     std::memcpy(exec_nr_, in.exec_nr, sizeof exec_nr_);
-    std::memcpy(launched_, in.launched, sizeof launched_);
-    std::memcpy(launched_nr_, in.launched_nr, sizeof launched_nr_);
+    std::memcpy(state_, in.state, sizeof state_);
+    std::memcpy(state_nr_, in.state_nr, sizeof state_nr_);
     cyc_loaded_ = visit;
 }
 
@@ -1692,41 +1693,41 @@ void Verifier::select_loop_bypass(bool bypass) {
         CycGraphs tmp;
         std::memcpy(tmp.exec, exec_, sizeof exec_);
         std::memcpy(tmp.exec_nr, exec_nr_, sizeof exec_nr_);
-        std::memcpy(tmp.launched, launched_, sizeof launched_);
-        std::memcpy(tmp.launched_nr, launched_nr_, sizeof launched_nr_);
+        std::memcpy(tmp.state, state_, sizeof state_);
+        std::memcpy(tmp.state_nr, state_nr_, sizeof state_nr_);
         std::memcpy(exec_, bypass_graphs_.exec, sizeof exec_);
         std::memcpy(exec_nr_, bypass_graphs_.exec_nr, sizeof exec_nr_);
-        std::memcpy(launched_, bypass_graphs_.launched, sizeof launched_);
-        std::memcpy(launched_nr_, bypass_graphs_.launched_nr, sizeof launched_nr_);
+        std::memcpy(state_, bypass_graphs_.state, sizeof state_);
+        std::memcpy(state_nr_, bypass_graphs_.state_nr, sizeof state_nr_);
         bypass_graphs_ = tmp;
     } else if (bypass) {
         if (cyc_loaded_ >= 0 && cyc_loaded_ < (int) cyc_graphs_.size()) {
             CycGraphs& out = cyc_graphs_[(size_t) cyc_loaded_];
             std::memcpy(out.exec, exec_, sizeof exec_);
             std::memcpy(out.exec_nr, exec_nr_, sizeof exec_nr_);
-            std::memcpy(out.launched, launched_, sizeof launched_);
-            std::memcpy(out.launched_nr, launched_nr_, sizeof launched_nr_);
+            std::memcpy(out.state, state_, sizeof state_);
+            std::memcpy(out.state_nr, state_nr_, sizeof state_nr_);
         }
         std::memcpy(exec_, bypass_graphs_.exec, sizeof exec_);
         std::memcpy(exec_nr_, bypass_graphs_.exec_nr, sizeof exec_nr_);
-        std::memcpy(launched_, bypass_graphs_.launched, sizeof launched_);
-        std::memcpy(launched_nr_, bypass_graphs_.launched_nr, sizeof launched_nr_);
+        std::memcpy(state_, bypass_graphs_.state, sizeof state_);
+        std::memcpy(state_nr_, bypass_graphs_.state_nr, sizeof state_nr_);
     } else {
         std::memcpy(bypass_graphs_.exec, exec_, sizeof exec_);
         std::memcpy(bypass_graphs_.exec_nr, exec_nr_, sizeof exec_nr_);
-        std::memcpy(bypass_graphs_.launched, launched_, sizeof launched_);
-        std::memcpy(bypass_graphs_.launched_nr, launched_nr_, sizeof launched_nr_);
+        std::memcpy(bypass_graphs_.state, state_, sizeof state_);
+        std::memcpy(bypass_graphs_.state_nr, state_nr_, sizeof state_nr_);
         if (cyc_loaded_ >= 0 && cyc_loaded_ < (int) cyc_graphs_.size()) {
             const CycGraphs& in = cyc_graphs_[(size_t) cyc_loaded_];
             std::memcpy(exec_, in.exec, sizeof exec_);
             std::memcpy(exec_nr_, in.exec_nr, sizeof exec_nr_);
-            std::memcpy(launched_, in.launched, sizeof launched_);
-            std::memcpy(launched_nr_, in.launched_nr, sizeof launched_nr_);
+            std::memcpy(state_, in.state, sizeof state_);
+            std::memcpy(state_nr_, in.state_nr, sizeof state_nr_);
         } else {
             std::memset(exec_, 0, sizeof exec_);
             std::memset(exec_nr_, 0, sizeof exec_nr_);
-            std::memset(launched_, 0, sizeof launched_);
-            std::memset(launched_nr_, 0, sizeof launched_nr_);
+            std::memset(state_, 0, sizeof state_);
+            std::memset(state_nr_, 0, sizeof state_nr_);
         }
     }
     std::swap(commit_exec_, bypass_commit_exec_);
@@ -1763,8 +1764,9 @@ void Verifier::set_loop_cd_in_thinking(bool in_thinking) {
 // so the CPU computes A's experts of layer l while the GPU runs B's mixer and router of layer l, and B's experts
 // while the GPU combines A and runs A's layer l+1.  B's mixer only needs A's mixer of the same layer (K/V, GDN
 // state), never A's experts, so nothing waits that did not wait before.  Every token's arithmetic is unchanged.
-bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+bool Verifier::record_window(int T, cudaStream_t cs, bool need_logits, VerifyWindowState& window, std::string& err) {
     using namespace strata::kernels;
+    window = {};
     const ModelGeometry& g = *g_;
     const WeightTable& wt = *wt_;
     SessionState& ss = *ss_;
@@ -3876,14 +3878,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     // kFusedGrMaxT columns a launch: a longer window (--lookup-max-t) runs them in chunks of that many columns (one
     // chunk - the same launches as before - for every window up to kFusedGrMaxT tokens)
     stamp(g.n_layers, 0, 0);
-    head_bitplane_used_ = false;
     {
         const WeightRef *hn = wt.find("output_hc_norm.weight"), *hd = wt.find("output_hc_down.weight"),
                         *hu = wt.find("output_hc_up.weight");
         if (!hn || !hd || !hu) { err = "verify: an output_hc_* weight is missing"; return false; }
-        static const bool logits_dump = std::getenv("STRATA_LOGITS_DUMP") != nullptr;
+        static const bool logits_dump = std::getenv("STRATA_LOGITS_DUMP") != nullptr ||
+                                        std::getenv("STRATA_LOGPOS") != nullptr ||
+                                        std::getenv("STRATA_FOLLOW_LOGPOS") != nullptr;
         const bool use_bitplane = head_ != nullptr && head_->loaded() && head_->bitplane() != nullptr &&
-                                  T <= 16 && (head_->type() == 8 || T >= 4) && !logits_dump;
+                                  T <= 16 && (head_->type() == 8 || T >= 4) && !logits_dump && !need_logits;
         // dec2 (q4_lite, a window wider than kFusedGrMaxT): the Q8_0 final mixer reads all T columns in one call (the
         // one-pass wide read where it applies, else its own slices: the same values) and the head's matvec then runs
         // in column groups of at most kFusedGrMaxT from the one q8_1 image (STRATA_HEAD_ONECALL=1: one native_mmvq of
@@ -3979,7 +3982,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                             nf_dst, cs);
                 } else if (use_bitplane && strata::kernels::vhead_bitplane_argmax(head_->bitplane(), xq_, HT, m_out_ + h0, cs,
                                                                            nf_dst, strata::kernels::kNonfiniteBlocks)) {
-                    head_bitplane_used_ = true;
+                    window.bitplane = true;
                 } else if (head_wide && !head_onecall()) {   // the head's column groups from the one q8_1 image
                     // dec2: a Q6_K head in one pass over the matrix (vhead_q6k16: each column bitwise the group's)
                     // (a 32 / 64-row build: pieces of 16 columns, the contract's reference; a piece vhead_q6k16 does not take -
@@ -4022,7 +4025,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // Greedy, the default, is recorded here as before (no extra launch or sync per window). A request that
         // samples or penalizes is sampled again host-side after the replay (run()) with its own parameters and a
         // fresh draw counter: a captured sampler would bake them in and replay the same draws forever.
-        if (!head_bitplane_used_ && !(head_ != nullptr && head_->loaded() && head_->is_split() && T <= head_->max_split_t())) {
+        if (!window.bitplane && !(head_ != nullptr && head_->loaded() && head_->is_split() && T <= head_->max_split_t())) {
             if (argmax_rows_wanted()) {   // sm_80 to sm_89 (sm_7x opt-in): the pick over many blocks a row (bitwise the one-block kernel's)
                 argmax_rows(head_logits_, T, (int) n_vocab_, arg_scratch_, m_out_, cs);
             } else {
@@ -4146,10 +4149,23 @@ void Verifier::refresh_ar() {
     }
 }
 
-bool Verifier::capture(int T, std::string& err) {
-    const auto cap_t0 = std::chrono::steady_clock::now();
+bool Verifier::capture(int T, std::string& err, bool pipeline) {
     cudaGraphExec_t& exec_t = ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T];
-    if (exec_t != nullptr) return true;
+    auto& window = (ar_off_ ? state_nr_ : state_)[sel_long_][T];
+    if (exec_t != nullptr && !window.bitplane) return true;
+    // Pipelined windows cannot be recaptured while in flight. A regular window can
+    // upgrade a greedy warm-up graph once when a request first needs full logits.
+    const bool need_logits = pipeline || (head_sampling_ && (logprobs_ || verify_sample_needed(sampling_, hist_d_ != nullptr)));
+    if (exec_t != nullptr) {
+        if (!window.replace_for_logits(need_logits)) return true;
+        const auto status = cudaGraphExecDestroy(exec_t);
+        if (status != cudaSuccess) {
+            err = std::string("verify: replacing the greedy graph: ") + cudaGetErrorString(status);
+            return false;
+        }
+        exec_t = nullptr;
+    }
+    const auto cap_t0 = std::chrono::steady_clock::now();
     {   // said before the capture: a process that exits inside it (#1275: Windows, 313 MiB free) leaves this line as the trace
         size_t free_b = 0, total_b = 0;
         if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess)
@@ -4171,7 +4187,7 @@ bool Verifier::capture(int T, std::string& err) {
     prio_tails_.clear();
 #endif
     std::string rerr;
-    const bool ok = record_window(T, cs_, rerr);
+    const bool ok = record_window(T, cs_, need_logits, window, rerr);
     cudaGraph_t graph = nullptr;
     const cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
     if (!ok) {
@@ -4812,7 +4828,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     if (!pre) refresh_ar();
     // STRATA_SELECT_LONG: the select kernels this window's context pays off with (the same on every stage)
     sel_long_ = select_long_on() && pos0 + T >= select_long_at() ? 1 : 0;
-    if (!capture(T, err) || !capture_commit(err)) return false;
+    if ((!pre && !capture(T, err)) || !capture_commit(err)) return false;
     const bool chain = chain_overlap();
     if (chain) {   // capture the next stage's window here, on this thread, so the helper only stages and launches
         const OnDevice on_next(next_->device_);
@@ -4844,7 +4860,9 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
 #endif
     const bool test_stall = g_test_stall > 0 && windows + 1 == g_test_stall;   // #267 test hook (off: false)
     bool flag_raised = false;   // the PLE flag went up before the launch (early_ple_flag_mode)
-    bool& graph_launched = ar_off_ ? launched_nr_[sel_long_][T] : launched_[sel_long_][T];
+    auto& window = (ar_off_ ? state_nr_ : state_)[sel_long_][T];
+    head_replay_.begin(window.bitplane);
+    bool& graph_launched = window.launched;
     if (!pre && ar_on() && !test_stall && (early_ple_flag_mode() == 1 || (early_ple_flag_mode() == 2 && !graph_launched))) {
         if (do_ple) {
             const Clock::time_point tp = Clock::now();
@@ -5220,9 +5238,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         return true;
     }
     const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
-    if (head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr)) {
+    if (head_sampling_ && verify_sample_needed(sampling_, hist_d_ != nullptr)) {
         ensure_full_logits(T, false);
-        ensure_head_logits(T);
         SamplerParams sp = sampling_;
         sp.counter = (uint64_t) pos0;
         // STRATA_SPEC_PROB: the drafter's q lists for this window, judged by rejection sampling (spec_prob.hpp)
@@ -5476,20 +5493,6 @@ void Verifier::publish_plan(void* ctx) {
     *(volatile uint32_t*) v->h_flagA_ = v->cur_layer_ + 1;
 }
 
-void Verifier::ensure_head_logits(int T) {
-    if (!head_bitplane_used_ || head_ == nullptr || !head_->loaded() || head_mixed_ == nullptr || head_logits_ == nullptr)
-        return;
-    const int64_t N = g_->n_embd;
-    for (int h0 = 0; h0 < T; h0 += strata::kernels::kFusedGrMaxT) {
-        const int HT = std::min(T - h0, strata::kernels::kFusedGrMaxT);
-        strata::kernels::native_quantize_q8_1(head_mixed_ + (size_t) h0 * N, xq_, (int) N, HT, cs_);
-        strata::kernels::native_mmvq(head_->type(), head_->weights(), xq_,
-                                     head_logits_ + (size_t) h0 * (size_t) n_vocab_,
-                                     (int) N, (int) n_vocab_, HT, cs_);
-    }
-    head_bitplane_used_ = false;
-}
-
 bool Verifier::window_logprobs(const int32_t* targets, int T, int64_t pos0, int32_t extra_id, std::FILE* out,
                                std::string& err) {
     if (next_ != nullptr) return next_->window_logprobs(targets, T, pos0, extra_id, out, err);
@@ -5507,15 +5510,11 @@ bool Verifier::window_logprobs(const int32_t* targets, int T, int64_t pos0, int3
             return false;
         }
 #else
-    if (head_logits_ == nullptr || n_vocab_ <= 0 || T <= 0 || targets == nullptr || out == nullptr) {
+    if (head_logits_ == nullptr || n_vocab_ <= 0 || T <= 0 || T > last_t_ || targets == nullptr || out == nullptr) {
         err = "window_logprobs: no head logits for this window";
         return false;
     }
-    if (head_bitplane_used_) {
-        ensure_head_logits(T);
-        (void) cudaStreamSynchronize(cs_);
-    }
-    ensure_full_logits(T, true);
+    ensure_full_logits(last_t_, true);   // a later reader may also ask for rows beyond this prefix
     // run() synchronized cs_ before returning, so the head of this window is complete
     std::vector<float> h((size_t) T * (size_t) n_vocab_);
     if (cudaMemcpy(h.data(), head_logits_, h.size() * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
@@ -5778,7 +5777,7 @@ bool Verifier::adopt_batch_graph(std::map<std::vector<int>, cudaGraphExec_t>& m,
         if (it->first == key || it->second == nullptr || !same_batch_class(it->first, key)) continue;
         ++in_class;
         const auto u = lru ? bm_used_.find(it->first) : bm_used_.end();
-        const uint64_t t = u == bm_used_.end() ? 0 : u->second;
+        const uint64_t t = u == bm_used_.end() ? 0 : u->second.used;
         if (donor == m.end() || t < oldest) { oldest = t; donor = it; }
     }
     if (donor == m.end() || in_class < keep) return false;   // room for one more layout: instantiate as before
@@ -5801,9 +5800,20 @@ bool Verifier::adopt_batch_graph(std::map<std::vector<int>, cudaGraphExec_t>& m,
 #endif
 }
 
-bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err) {
+bool Verifier::capture_batch(const int* rows, int S, int hbase, VerifyWindowState& window, std::string& err) {
     cudaGraphExec_t& ex = exec_bm_[bkey(rows, S, hbase)];
-    if (ex != nullptr) return true;
+    if (ex != nullptr && !window.bitplane) return true;
+    const bool need_logits = head_ != nullptr && head_->bitplane() != nullptr &&
+                             verify_batch_needs_logits(slot_sp_.data(), rows, S);
+    if (ex != nullptr) {
+        if (!window.replace_for_logits(need_logits)) return true;
+        const auto status = cudaGraphExecDestroy(ex);
+        if (status != cudaSuccess) {
+            err = std::string("verify: replacing the greedy batch graph: ") + cudaGetErrorString(status);
+            return false;
+        }
+        ex = nullptr;
+    }
     const auto t_cap0 = std::chrono::steady_clock::now();
     const uint64_t adopted0 = bm_adopted_;
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
@@ -5815,7 +5825,7 @@ bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err
     for (int t = 0; t < S; ++t) brow_[t] = rows[t];
     std::string rerr;
     sel_long_ = 0;   // batch rows: the one-CTA select
-    const bool ok = record_window(S, cs_, rerr);
+    const bool ok = record_window(S, cs_, need_logits, window, rerr);
     batch_rec_ = false;
     row_base_ = 0;
     cudaGraph_t graph = nullptr;
@@ -6186,7 +6196,7 @@ bool Verifier::evict_batch_graph(const std::vector<int>& keep, bool& evicted, st
     for (auto it = exec_bm_.begin(); it != exec_bm_.end(); ++it) {
         if (it->first == keep) continue;
         const auto u = bm_used_.find(it->first);
-        const uint64_t t = u == bm_used_.end() ? 0 : u->second;
+        const uint64_t t = u == bm_used_.end() ? 0 : u->second.used;
         if (t < oldest) { oldest = t; old = it; }
     }
     if (old == exec_bm_.end()) return true;
@@ -6233,7 +6243,7 @@ bool Verifier::drop_window_graphs(int& dropped, std::string& err) {
                 } else {
                     bank.exec[s][t] = bank.exec_nr[s][t] = nullptr;
                 }
-                bank.launched[s][t] = bank.launched_nr[s][t] = false;
+                bank.state[s][t] = bank.state_nr[s][t] = {};
             }
     };
 #endif
@@ -6245,7 +6255,7 @@ bool Verifier::drop_window_graphs(int& dropped, std::string& err) {
                     *e = nullptr;
                     ++dropped;
                 }
-            launched_[s][t] = launched_nr_[s][t] = false;   // the next graph of that size is a cold first launch again
+            state_[s][t] = state_nr_[s][t] = {};   // the next graph of that size is a cold first launch again
         }
 #ifdef STRATA_WITH_LOOP
     for (size_t v = 0; v < cyc_graphs_.size(); ++v) drop_bank(cyc_graphs_[v], (int) v != cyc_loaded_);
@@ -6270,7 +6280,7 @@ bool Verifier::evict_window_graph(int keep_t, bool& evicted, std::string& err) {
     cudaGraphExec_t& e = ar_off_ ? exec_nr_[sel_long_][victim] : exec_[sel_long_][victim];
     cudaGraphExecDestroy(e);
     e = nullptr;
-    (ar_off_ ? launched_nr_ : launched_)[sel_long_][victim] = false;   // the next graph of that size is a cold first launch again
+    (ar_off_ ? state_nr_ : state_)[sel_long_][victim] = {};   // the next graph of that size is a cold first launch again
     evicted = true;
     return true;
 }
@@ -6430,7 +6440,6 @@ bool Verifier::prepare(int T, bool& no_vram, std::string& err) {
     if (next_ != nullptr || lb_ > 0) return true;
     const OnDevice on_device(device_);
     refresh_ar();
-    if ((ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T]) != nullptr) return true;
     capture_oom_ = false;
     if (capture(T, err)) return true;
     no_vram = capture_oom_;
@@ -6464,10 +6473,13 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
     if (batch_graph_limit_ > 0 && exec_bm_.find(key) == exec_bm_.end() && exec_bm_.size() >= batch_graph_limit_ &&
         !evict_batch_graph(key, evicted, err))
         return false;
-    bm_used_[key] = ++bm_tick_;
+    auto& layout = bm_used_[key];
+    layout.used = ++bm_tick_;
     // (a pipelined window that commits after the verdict has its own commit graph: capture_deferred)
-    if (!capture_batch(rows, S, hbase, err) || (!staging_deferred_ && !capture_commit_batch(rows, S, hbase, err)))
+    if (!capture_batch(rows, S, hbase, layout.window, err) || (!staging_deferred_ && !capture_commit_batch(rows, S, hbase, err)))
         return false;
+    head_replay_.begin(layout.window.bitplane);
+    split_logits_materialized_ = false;
     const Clock::time_point t0 = Clock::now();
     const QsaShapes s = shapes_of(g);
     for (int t = 0; t < S; ++t) {
@@ -6779,11 +6791,10 @@ int Verifier::slot_row_draw(int S, int t, strata::kernels::SamplerParams& sp, co
                             std::string& err) {
     constexpr int kSlotHistMax = 4096;   // serve's kPenaltyWindowCap
     sp = slot_sp_[(size_t) last_rows_[t]];
-    const bool pen = sp.penalty_last_n > 0 && (sp.penalty_repeat != 1.0f || sp.penalty_freq != 0.0f || sp.penalty_present != 0.0f);
-    const bool bias = sp.logit_bias != nullptr;
+    const bool pen = verify_slot_penalties(sp);
     hist = nullptr;
     hlen = 0;
-    if ((sp.greedy || sp.temperature <= 0.0f) && !pen && !bias) return 0;   // a plain greedy slot keeps the window's argmax token untouched
+    if (!verify_sample_needed(sp, pen)) return 0;   // a plain greedy slot keeps the window's argmax token untouched
     sp.counter = (uint64_t) last_pos_b_[t];   // Philox(seed, position): the solo window's draw for this position
     if (!pen) { sp.penalty_last_n = 0; return 1; }
     std::vector<const int32_t*> tails(slots_.size(), nullptr);
@@ -7042,7 +7053,22 @@ void Verifier::ensure_full_logits(int T, bool sync) const {
     (void) T;
     (void) sync;
 #else
-    if (split_logits_materialized_ || head_ == nullptr || !head_->is_split() || T <= 0 || T > head_->max_split_t()) return;
+    if (head_ == nullptr || T <= 0) return;
+    if (head_replay_.pending()) {
+        const OnDevice on_device(device_);
+        const int64_t N = g_->n_embd;
+        for (int h0 = 0; h0 < T; h0 += strata::kernels::kFusedGrMaxT) {
+            const int HT = std::min(T - h0, strata::kernels::kFusedGrMaxT);
+            strata::kernels::native_quantize_q8_1(head_mixed_ + (size_t) h0 * N, xq_, (int) N, HT, cs_);
+            strata::kernels::native_mmvq(head_->type(), head_->weights(), xq_,
+                                         head_logits_ + (size_t) h0 * (size_t) n_vocab_,
+                                         (int) N, (int) n_vocab_, HT, cs_);
+        }
+        if (sync) (void) cudaStreamSynchronize(cs_);
+        head_replay_.materialized();
+        return;
+    }
+    if (split_logits_materialized_ || !head_->is_split() || T > head_->max_split_t()) return;
     const OnDevice on_device(device_);
     head_->materialize_logits(head_logits_, T, cs_);
     if (sync) (void) cudaStreamSynchronize(cs_);
@@ -7055,7 +7081,8 @@ bool Verifier::copy_logits(int t, float* host) const {
     return strata::metal_engine::window_copy_logits(metal_, t, host);
 #endif
     if (next_ != nullptr) return next_->copy_logits(t, host);   // a layer split: the head is on the last stage
-    if (head_logits_ == nullptr || host == nullptr || t < 0 || n_vocab_ <= 0) return false;
+    if (head_logits_ == nullptr || host == nullptr || t < 0 || t >= last_t_ || n_vocab_ <= 0) return false;
+    const OnDevice on_device(device_);
     ensure_full_logits(last_t_, true);
     return cudaMemcpy(host, head_logits_ + (size_t) t * (size_t) n_vocab_, (size_t) n_vocab_ * sizeof(float),
                       cudaMemcpyDeviceToHost) == cudaSuccess;
@@ -7100,7 +7127,7 @@ bool Verifier::capture_all(std::string& err) {
     for (int sl = 0; sl < (select_long_on() ? 2 : 1); ++sl) {
         sel_long_ = sl;
         for (int T = 1; T <= max_t_; ++T)
-            if (!capture(T, err)) return false;
+            if (!capture(T, err, true)) return false;
     }
     sel_long_ = 0;
     if (!capture_commit(err)) return false;
@@ -7194,6 +7221,7 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
             return false;
         }
     }
+    head_replay_.begin(state_[sl][T].bitplane);
     const cudaError_t le = cudaGraphLaunch(exec_[sl][T], cs_);
     trace_ev("LAUNCHED", -1, -1, (int64_t) le);
     if (le != cudaSuccess) { if (peer_autonomous_) (void) release_gpu_waits(1000); err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
@@ -7353,8 +7381,7 @@ bool Verifier::pl_finish(int32_t* out, std::string& err) {
     trace_ev("DONE (pipelined)", -1, -1, (int64_t) (now_ms() - fl_launch_ms_));
     if (le_ < g.n_layers) return true;   // an earlier stage: the hand-off is written
     const int T = fl_T_;
-    const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
-    if (head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr)) {
+    if (head_sampling_ && verify_sample_needed(sampling_, hist_d_ != nullptr)) {
         ensure_full_logits(T, false);   // run()'s host-side sampling, Philox(seed, pos0 + t)
         SamplerParams sp = sampling_;
         sp.counter = (uint64_t) last_pos0_;
