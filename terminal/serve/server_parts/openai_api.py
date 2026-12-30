@@ -6,6 +6,7 @@ import collections
 import codecs
 import json
 import math
+from io import StringIO
 from serve.structured import extract_json
 
 
@@ -161,7 +162,7 @@ def _is_json(text: str) -> bool:
 
 
 def openai_collect(chunks) -> dict:
-    content, reasoning, by_index, last, mcp = [], [], {}, None, []
+    content, reasoning, by_index, last, mcp = StringIO(), StringIO(), {}, None, []
     lps = {}                                       # "content" / "reasoning_content" -> logprob entries
     for c in chunks:
         if c is None:                              # a heartbeat
@@ -171,26 +172,37 @@ def openai_collect(chunks) -> dict:
         for k, v in (c["choices"][0].get("logprobs") or {}).items():
             lps.setdefault(k, []).extend(v)
         d = c["choices"][0]["delta"]
-        content.append(d.get("content") or "")
-        reasoning.append(d.get("reasoning_content") or "")
+        if d.get("content"):
+            content.write(d["content"])
+        if d.get("reasoning_content"):
+            reasoning.write(d["reasoning_content"])
         for tc in d.get("tool_calls") or []:       # streamed calls arrive in pieces: merge them by index
-            cur = by_index.setdefault(tc.get("index", len(by_index)), {"id": None, "type": "function",
-                                                                        "function": {"name": "", "arguments": ""}})
+            index = tc.get("index", len(by_index))
+            if index not in by_index:
+                by_index[index] = {"id": None, "type": "function",
+                                   "function": {"name": StringIO(), "arguments": StringIO()}}
+            cur = by_index[index]
             cur["id"] = tc.get("id") or cur["id"]
             fn = tc.get("function") or {}
-            cur["function"]["name"] += fn.get("name") or ""
-            cur["function"]["arguments"] += fn.get("arguments") or ""
+            if fn.get("name"):
+                cur["function"]["name"].write(fn["name"])
+            if fn.get("arguments"):
+                cur["function"]["arguments"].write(fn["arguments"])
         last = c
     calls = [by_index[i] for i in sorted(by_index)]
+    for call in calls:
+        fn = call["function"]
+        fn["name"], fn["arguments"] = fn["name"].getvalue(), fn["arguments"].getvalue()
     if last["choices"][0]["finish_reason"] != "tool_calls":
         calls = [c for c in calls if _is_json(c["function"]["arguments"])]   # a call the output ended inside (#211)
     # null content only beside tool calls, as OpenAI sends it; a reply that ran out of tokens while thinking gets ""
     # so strict OpenAI clients and proxies that require a string do not fail on it.
-    msg = {"role": "assistant", "content": "".join(content) or (None if calls else "")}
-    if "".join(reasoning).strip() and "".join(reasoning).strip() == "".join(content).strip():
-        reasoning = []              # a turn with no </think>: the text is the answer; it is not also reasoning
-    if "".join(reasoning):
-        msg["reasoning_content"] = "".join(reasoning)
+    text, thought = content.getvalue(), reasoning.getvalue()
+    msg = {"role": "assistant", "content": text or (None if calls else "")}
+    # A turn with no </think>: the text is the answer, so omit a duplicate reasoning block.
+    stripped = thought.strip()
+    if thought and (not stripped or stripped != text.strip()):
+        msg["reasoning_content"] = thought
     if calls:
         msg["tool_calls"] = calls
     if mcp:
