@@ -4,13 +4,13 @@
 
 # Muse Glimmer 1.5 30B on one RTX 3090
 
-[Benchmark results and CUDA flags](#experimental-muse-optimizations-on-cuda)
+**[Download for Windows x64 · 0.2.46.3](https://github.com/niksan/Strata/releases/download/windows-v0.2.46.3/Strata-niksan-0.2.46.3-Muse-windows-x64-setup.exe)** · [Windows setup](#windows-x64) · [Benchmark results and CUDA flags](#experimental-muse-optimizations-on-cuda)
 
 Run Muse locally with packed INT4 or GSQ-RCO IQ3_S weights and DFlash‑2. On one RTX 3090, the optimized IQ3_S configuration passed **40/40 coding tasks** and averaged **207.93 tok/s at decode** and **2,171.16 tok/s at prefill** with a 512K window. With [507,888 input tokens](#prefill-and-cache-reuse-at-512k), prefill averaged **1,357.48 tok/s**.
 
-The CUDA launcher uses 256-row prefill blocks by default. In a separate [1M retrieval test](docs/muse-3090/README.md), Muse found all five codes in a document with **1,032,176 input tokens**. Each new question reused 1,031,936 tokens.
+The `muse.sh` CUDA launcher uses 256-row prefill blocks by default. In a separate [1M retrieval test](docs/muse-3090/README.md), Muse found all five codes in a document with **1,032,176 input tokens**. Each new question reused 1,031,936 tokens.
 
-**On Apple Silicon**, see the [experimental macOS instructions](#macos). The table and benchmarks below apply to CUDA.
+**On Apple Silicon**, see the [experimental macOS instructions](#macos). The table below lists the `muse.sh` presets for CUDA.
 
 | Preset | Context slots | Max input with 16,384 reserved for output | Prompt prefix reuse |
 |---|---:|---:|---|
@@ -23,12 +23,24 @@ The experimental `512k` and `1m` presets reuse the previous request in the same 
 
 ## Quick start
 
-### Linux and Windows with NVIDIA
+### Windows x64
+
+[Download the Strata Desktop 0.2.46.3 installer](https://github.com/niksan/Strata/releases/download/windows-v0.2.46.3/Strata-niksan-0.2.46.3-Muse-windows-x64-setup.exe) · [SHA-256](https://github.com/niksan/Strata/releases/download/windows-v0.2.46.3/Strata-niksan-0.2.46.3-Muse-windows-x64-setup.exe.sha256) · [Release notes](https://github.com/niksan/Strata/releases/tag/windows-v0.2.46.3)
+
+You need Windows x64, WebView2 and an NVIDIA driver. The app runs natively without WSL or the CUDA Toolkit. The installer is unsigned. Model weights download separately.
+
+1. Quit Strata, including its system tray icon. Run the EXE. It updates the previous niksan build for the current user. You can reuse existing model files.
+2. Select **Meta Muse-Glimmer 1.5 30B**, **GSQ-RCO IQ3_S** and **DFlash-2**. Install the Glimmer component and both model files if needed (about 15 GB of weights).
+3. Turn off image input, set one parallel request and keep **KV Auto**. Start with a **128K** window.
+
+We tested acceleration on a single 24 GB RTX 3090. The fork’s runner requires driver 580 or newer, a context of 4,096 to 524,288 tokens and ASCII paths to the weights. Other configurations use the standard Strata engine. Version 0.2.46.3 fixes long-prompt processing and enables adaptive prefill. See the [build scripts and benchmark instructions](tools/windows-muse-native/README.md) (in Russian).
+
+### Linux and WSL 2 with NVIDIA
 
 <details>
 <summary><strong>Windows via WSL 2 and Ubuntu</strong> · experimental</summary>
 
-There is no native Windows build of this Muse runner. We measured 512K and 1M on Linux. We haven’t tested the fork on WSL.
+These steps run the `muse.sh` server in Ubuntu. We measured its 512K and 1M presets on Linux. We haven’t tested the fork on WSL.
 
 1. Update the NVIDIA driver in Windows. In [PowerShell as Administrator](https://learn.microsoft.com/en-us/windows/wsl/install), run `wsl --install -d Ubuntu-24.04`. After rebooting, run `wsl -l -v` and check that Ubuntu uses WSL **2**.
 2. Open Ubuntu. If `nvidia-smi` lists your GPU, install the [CUDA Toolkit for WSL](https://docs.nvidia.com/cuda/wsl-user-guide/index.html). Keep the GPU driver on the Windows side only.
@@ -277,6 +289,6 @@ The check puts random codes at 5%, 25%, 50%, 75% and 95% of the records. It asks
 
 This fork builds on [alesha-pro/Strata at bf17265](https://github.com/alesha-pro/Strata/tree/bf172658fe448c9697a03ee63ec41270eeee2924) and [Niko1221/Strata](https://github.com/Niko1221/Strata). [Meta's model card](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4) describes long-context support. The upper limit here comes from `max_position_embeddings` in the text model configuration.
 
-On CUDA, contexts above 256K require one GPU and DFlash‑2. Both packed INT4 with q4 KV and GGUF with INT8 KV support up to 1M. Multi-GPU and offline plans retain the earlier cap. The desktop app and `strata launch` do not select this backend. The original Qwen code is also in this repository.
+On CUDA, contexts above 256K require one GPU and DFlash‑2. Both packed INT4 with q4 KV and GGUF with INT8 KV support up to 1M. Multi-GPU and offline plans retain the earlier cap. The stock desktop app and `strata launch` do not select this backend. The [niksan Windows build](#windows-x64) supports IQ3_S up to 512K. The original Qwen code is also in this repository.
 
 [Runner reference](engine/src/glimmer15/runner/README.md) · [Glimmer manual and upstream benchmarks](GLIMMER.md) · [Upstream Qwen guide](QWEN.md) · [Engine license](engine/src/glimmer15/LICENSE)

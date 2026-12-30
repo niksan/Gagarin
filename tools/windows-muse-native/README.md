@@ -10,6 +10,8 @@
 
 ## Установка
 
+[Скачать установщик 0.2.46.3](https://github.com/niksan/Strata/releases/download/windows-v0.2.46.3/Strata-niksan-0.2.46.3-Muse-windows-x64-setup.exe) · [SHA-256](https://github.com/niksan/Strata/releases/download/windows-v0.2.46.3/Strata-niksan-0.2.46.3-Muse-windows-x64-setup.exe.sha256) · [Описание релиза](https://github.com/niksan/Strata/releases/tag/windows-v0.2.46.3)
+
 Закройте Strata, включая значок в области уведомлений, и запустите
 `Strata-niksan-0.2.46.3-Muse-windows-x64-setup.exe`. Пакет без цифровой подписи.
 Нужны Windows x64, WebView2 и подходящий драйвер. WSL и локальная установка
