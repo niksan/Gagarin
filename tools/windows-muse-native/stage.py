@@ -22,7 +22,7 @@ patch(plugins/'strata-context.mjs', "export const name = 'strata-context';",
       "import { museOrder } from './muse-order.mjs';\nexport const name = 'strata-context';")
 patch(plugins/'strata-context.mjs', '  return withMessages(options, messages);\n}\n/** The paragraph about helpers',
       '  return withMessages(options, museOrder(options, messages));\n}\n/** The paragraph about helpers')
-license_files=['LICENSE','engine/src/glimmer15/third_party/nlohmann/LICENSE.MIT']
+license_files=['LICENSE','notices/TUNDRA-MIT.txt','engine/src/glimmer15/third_party/nlohmann/LICENSE.MIT']
 (stage/'LICENSE.txt').write_text('\n\n'.join((here.parents[1]/f).read_text(encoding="utf-8")
                                           for f in license_files),encoding="utf-8")
 shutil.copyfile(here.parents[1]/'engine/third_party/strata-ggml/LICENSE',stage/'LICENSE-ggml.txt')
