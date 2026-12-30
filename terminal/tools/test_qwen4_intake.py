@@ -661,6 +661,13 @@ class TablesMatchTheSources(unittest.TestCase):
         self.assertEqual({m.group(1) for m in re.finditer(r'\{"([^"]+)", &core::ModelGeometry::\w+\}', pins)},
                          {k for k, _ in Q.PINNED} - {"expert_shared_feed_forward_length"})
 
+    def test_iq2_down_still_requires_whole_blocks(self):
+        for backend in ("cuda", "hip"):
+            for down in (16, 17, 22):
+                with self.subTest(backend=backend, down=down):
+                    self.assertTrue(Q.expert_pair_ok(backend, 21, down, 4096, 1024))
+                    self.assertFalse(Q.expert_pair_ok(backend, 21, down, 4096, 1023))
+
     def test_cuda_and_hip_lists(self):
         iq = _read("src/kernels/cuda/iq_kernels.cu")
         L = Q.BACKEND_LISTS["cuda"]
