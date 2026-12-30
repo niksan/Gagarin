@@ -342,6 +342,47 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def copy_from_hf_cache(location: str, dst: Path, *, size: int, sha256: str | None,
+                       progress=None, cancel=None) -> bool:
+    """Hash a local Hub blob while copying. Never damage a resumable partial on a cache miss."""
+    from strata_control import atomic, discovery
+    import tempfile
+
+    if not sha256 or size <= 0:
+        return False
+    for cached in discovery.hf_cache_candidates(location, size):
+        if cancel is not None and cancel.is_set():
+            raise Cancelled()
+        tmp = None
+        try:
+            digest = hashlib.sha256()
+            count = 0
+            with cached.open("rb") as src, tempfile.NamedTemporaryFile(dir=dst.parent, delete=False) as out:
+                tmp = Path(out.name)
+                for data in iter(lambda: src.read(CHUNK), b""):
+                    if cancel is not None and cancel.is_set():
+                        raise Cancelled()
+                    count += len(data)
+                    if count > size:
+                        break
+                    digest.update(data)
+                    out.write(data)
+                    if progress:
+                        progress(count, size)
+            if cancel is not None and cancel.is_set():
+                raise Cancelled()
+            if count == size and digest.hexdigest() == sha256.lower():
+                atomic.replace(tmp, dst)
+                return True
+        except OSError:
+            # Cache eviction or a read error must not prevent a regular download.
+            continue
+        finally:
+            if tmp is not None:
+                tmp.unlink(missing_ok=True)
+    return False
+
+
 def download(location: str, partial: Path, *, size: int, sha256: str,
              progress: Callable[[int, int], None] | None = None,
              cancel: threading.Event | None = None, timeout: float = 60, what: str | None = None,
@@ -360,6 +401,9 @@ def download(location: str, partial: Path, *, size: int, sha256: str,
     if have > size:
         partial.unlink()
         have = 0
+    if have < size and kind_of(location) in ("http", "https"):
+        if copy_from_hf_cache(location, partial, size=size, sha256=sha256, progress=progress, cancel=cancel):
+            return partial
     if have < size:
         what = what or "the download"
         clock = netpolicy.StallClock()

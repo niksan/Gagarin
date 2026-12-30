@@ -256,6 +256,7 @@ class InstalledModelsNeedNoNetwork(unittest.TestCase):
                     'MTP_BASE = f"https://huggingface.co/thinkingmachines/Inkling-2-Mini/resolve/{MTP_COMMIT}"',   # inkling_family.py: the pinned drafter source, only setup.py opens it (behind acquisition.require)  # inkling_family.py comment (nothing opens it)
                     '"""True when `hostname` is Hugging Face (huggingface.co / hf.co) or the configured HF_ENDPOINT host."""',  # transfer.py _hf_host() host check for HF_TOKEN scoping (opens nothing)
                     'if h == "huggingface.co" or h.endswith(".huggingface.co") or h == "hf.co" or h.endswith(".hf.co"):',
+                    'or host == "hf-mirror.com" or host.endswith(".hf-mirror.com")',  # discovery.py checks a local cache path only
                     'ep = (env.get("HF_ENDPOINT") or "").strip()',
                     # inkling_family._own_url: the address of OUR planned DFlash 2 copy (strata-engine/Inkling-2-Mini-DFlash2 at a pinned commit; empty until the upload and the
                     # owner's choice). Like DFLASH2_URL above it is only read by setup's and `strata drafting fetch`'s download, behind acquisition.require.

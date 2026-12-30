@@ -3945,6 +3945,8 @@ def download(url, dst: Path, what=None, mirrors: tuple = (), expect: tuple | Non
         ok(f"{what or dst.name} already downloaded")
         return
     pin_here = file_pin(url) if url.startswith(("http://", "https://")) else None
+    if pin_here is None and expect and expect[0] and expect[1]:
+        pin_here = (int(expect[0]), str(expect[1]).lower())
     if pin_here and dst.is_file() and dst.stat().st_size == pin_here[0] and not dst.with_name(dst.name + ".part").exists():
         # a file copied in by hand (or whose mark was lost) that is the pinned size: check it here, no network, so a PC with every file
         # but no internet can start
@@ -3960,6 +3962,12 @@ def download(url, dst: Path, what=None, mirrors: tuple = (), expect: tuple | Non
             os.replace(bad, dst)
             mark(dst, f"sha256 {pin_here[1]}")
             ok(f"{what or dst.name} is already here (checked)")
+            return
+    if pin_here and not dst.exists() and url.startswith(("http://", "https://")):
+        from strata_control import transfer
+        if transfer.copy_from_hf_cache(url, dst, size=pin_here[0], sha256=pin_here[1]):
+            mark(dst, f"sha256 {pin_here[1]}")
+            ok(f"{what or dst.name} reused from Hugging Face cache (verified)")
             return
     acquisition.require(what or dst.name)
     if not url.startswith(("http://", "https://")):

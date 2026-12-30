@@ -487,6 +487,91 @@ def in_hf_cache(path: str | os.PathLike[str], environ=None) -> bool:
         return False
 
 
+def hf_cache_roots(environ=None) -> list[Path]:
+    """Existing Hugging Face Hub cache roots (read-only), in huggingface_hub precedence order."""
+    env = os.environ if environ is None else environ
+    raw: list[Path] = []
+    for name in ("HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE"):
+        v = (env.get(name) or "").strip()
+        if v:
+            raw.append(Path(v))
+    hf_home = (env.get("HF_HOME") or "").strip()
+    if hf_home:
+        home_p = Path(hf_home)
+        raw.append(home_p / "hub")
+        raw.append(home_p)
+    raw.append(Path("~") / ".cache" / "huggingface" / "hub")
+    out: list[Path] = []
+    seen: set[str] = set()
+    for root in raw:
+        try:
+            root = root.expanduser()
+            if not root.is_dir():
+                continue
+            key = os.path.normcase(str(root.resolve()))
+        except (OSError, RuntimeError):
+            continue
+        if key not in seen:
+            seen.add(key)
+            out.append(root)
+    return out
+
+
+def parse_hf_resolve_url(url: str, environ=None) -> tuple[str, str, str] | None:
+    """Recognize Hub file paths for local lookup only, never for network requests."""
+    import urllib.parse
+    from strata_control.transfer import _hf_host
+    try:
+        parsed = urllib.parse.urlsplit(str(url or "").strip())
+        host = (parsed.hostname or "").lower()
+    except ValueError:
+        return None
+    if parsed.scheme not in ("http", "https"):
+        return None
+    # Public mirrors may supply the same pinned bytes. This does not extend token forwarding.
+    if not (_hf_host(host, environ) or host == "hf-mirror.com" or host.endswith(".hf-mirror.com")):
+        return None
+    parts = [urllib.parse.unquote(p) for p in parsed.path[1:].split("/")]
+    if len(parts) < 5 or parts[2] != "resolve":
+        return None
+    if any(p in ("", ".", "..") or any(c in p for c in "/\\:\0") for p in parts):
+        return None
+    return "/".join(parts[:2]), parts[3], "/".join(parts[4:])
+
+
+def hf_cache_candidates(url: str, size: int, environ=None):
+    """Yield matching local files. The caller must verify the pinned digest before use."""
+    parsed = parse_hf_resolve_url(url, environ)
+    if not parsed:
+        return
+    repo, rev, filename = parsed
+    seen = set()
+    for root in hf_cache_roots(environ):
+        directory = root / ("models--" + repo.replace("/", "--"))
+        snapshots = directory / "snapshots"
+        try:
+            if not snapshots.is_dir():
+                continue
+            repo_root = directory.resolve(strict=True)
+            if repo_root.parent != root.resolve():
+                continue
+            # A different revision may still refer to the same pinned blob.
+            exact = snapshots / rev
+            choices = [exact, *(s for s in snapshots.iterdir() if s != exact)]
+        except (OSError, RuntimeError):
+            continue
+        for snapshot in choices:
+            try:
+                path = (snapshot / filename).resolve(strict=True)
+                if repo_root not in path.parents or path in seen:
+                    continue
+                seen.add(path)
+                if path.is_file() and path.stat().st_size == size:
+                    yield path
+            except (OSError, RuntimeError):
+                continue
+
+
 def writable_beside(gguf: Path | None) -> Path | None:
     """The data folder guessed from where the person's own model file sits (`prepared_beside`'s "data_dir": the folder above a `models`
     folder), only when Strata may keep its own files there: it can write to it and neither it nor its models/ is inside a Hugging Face
