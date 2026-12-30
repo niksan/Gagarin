@@ -3,6 +3,8 @@ import html
 import json
 import re
 import uuid
+from collections import defaultdict
+from io import StringIO
 
 
 def fail(message):
@@ -152,8 +154,9 @@ class Policy:
             fail("expected up to four nonempty stop strings")
 
 
-INVOKE = re.compile(r'<atem:invoke\s+name="([^"]+)">\s*(.*?)</atem:invoke>', re.S)
+INVOKE = re.compile(r'<atem:invoke\s+name="([^"]+)">(.*)</atem:invoke>', re.S)
 PARAM = re.compile(r'<atem:parameter\s+name="([^"]+)">(.*?)</atem:parameter>', re.S)
+SPACE = re.compile(r'\s*')
 
 
 def _parameter_types(schema, depth=0):
@@ -193,21 +196,28 @@ def _parameter_value(value, schema):
 def parse_call(recipient, body, schemas):
     # Values are unescaped text, not XML. Preserve whitespace and strings
     # that look like numbers, including postal codes and account IDs.
-    block = re.fullmatch(r'\s*<atem:function_calls>\s*(.*?)\s*</atem:function_calls>\s*', body, re.S)
-    call = INVOKE.fullmatch(block[1]) if block else None
+    start, end = "<atem:function_calls>", "</atem:function_calls>"
+    block = body.strip()
+    call = None
+    if block.startswith(start) and block.endswith(end):
+        call = INVOKE.fullmatch(block[len(start):-len(end)].strip())
     if not call or html.unescape(call[1]) != recipient or recipient not in schemas:
         fail("malformed or unexpected function call")
     args = {}
-    rest = call[2].lstrip()
-    while rest:
-        match = PARAM.match(rest)
+    # Advance through the original block without copying each remaining suffix.
+    pos, limit = call.span(2)
+    while True:
+        pos = SPACE.match(call.string, pos, limit).end()
+        if pos == limit:
+            break
+        match = PARAM.match(call.string, pos, limit)
         if not match:
             fail("malformed tool parameter")
         key, value = html.unescape(match[1]), match[2]
         if key in args:
             fail("duplicate tool parameter")
         args[key] = _parameter_value(value, schemas[recipient].get(key))
-        rest = rest[match.end():].lstrip()
+        pos = match.end()
     return dict(id="call_" + uuid.uuid4().hex, type="function",
                 function=dict(name=recipient, arguments=json.dumps(args, ensure_ascii=False, allow_nan=False)))
 
@@ -223,19 +233,55 @@ class Channels:
         self.recipient = None
         self.inline_thought = 0
         self.calls = []
-        self.message = dict(role="assistant", content="")
+        self._text = defaultdict(StringIO)
+        self._message = None
         self.stopped = False
+
+    @property
+    def message(self):
+        # A caller may retain this dict while feeding further fragments. Once
+        # observed, keep that same dict live. Normally only finish() reads it.
+        if self._message is None:
+            self._message = dict(role="assistant", content="")
+            for key, stream in self._text.items():
+                self._message[key] = self._message.get(key, "") + stream.getvalue()
+            self._text.clear()
+        return self._message
 
     def text(self, key, value):
         if not value:
             return
-        self.message[key] = self.message.get(key, "") + value
+        if self._message is None:
+            self._text[key].write(value)
+        else:
+            self._message[key] = self._message.get(key, "") + value
         self.emit({key: value})
+
+    @property
+    def buffer(self):
+        return self._pending.getvalue() if self._pending is not None else self._buffer
+
+    @buffer.setter
+    def buffer(self, value):
+        self._pending = None
+        self._buffer = value
+
+    def _wait_for(self, marker):
+        # Headers, tool bodies and unfinished controls emit nothing until a
+        # delimiter arrives. Check only its possible overlap with the next chunk.
+        buffered = self.buffer
+        self._marker = marker
+        self._tail = buffered[1-len(marker):]
+        self._pending = StringIO()
+        self._pending.write(buffered)
+        self._buffer = ""
 
     def body(self, final, truncated=False):
         name = self.recipient
         if name not in ("self", "user", "commentary"):
-            if final and not truncated:
+            if not final:
+                self._wait_for("<|")
+            elif not truncated:
                 if self.calls and not self.policy.parallel:
                     fail("parallel calls are disabled")
                 call = parse_call(name, self.buffer, self.policy.schemas)
@@ -249,12 +295,13 @@ class Channels:
             if pos >= 0:
                 self.buffer = self.buffer[:pos]
                 self.stopped = True
-        if not private and re.search(r"</?atem:", self.buffer):
+        tags = self.text_tags if "<" in self.buffer else ()
+        if tags and not private and re.search(r"</?atem:", self.buffer):
             fail("unexpected ATEM in text channel")
         # Hold possible prefixes of delimiters until the next fragment.
         hold = 0
-        if not self.stopped:
-            words = self.text_tags if final else (*stops, *self.text_tags)
+        if not self.stopped and (tags or stops):
+            words = tags if final else (*stops, *tags)
             for word in words:
                 for k in range(min(len(self.buffer), len(word)-1), hold, -1):
                     if self.buffer.endswith(word[:k]):
@@ -268,11 +315,20 @@ class Channels:
         self.buffer = self.buffer[split:]
 
     def feed(self, fragment):
-        self.buffer += fragment
+        if self._pending is not None:
+            self._pending.write(fragment)
+            window = self._tail + fragment
+            if self._marker not in window:
+                self._tail = window[1-len(self._marker):]
+                return
+            self.buffer = self._pending.getvalue()
+        else:
+            self.buffer += fragment
         while not self.stopped:
             if self.recipient is None:
                 head, marker, tail = self.buffer.partition("<|message|>")
                 if not marker:
+                    self._wait_for("<|message|>")
                     return
                 head = head.removeprefix("<|start|>").removeprefix("assistant").strip()
                 if head and not head.startswith("to="):
@@ -298,6 +354,7 @@ class Channels:
                 continue
             marker, sep, rest = self.buffer[boundary.start():].partition("|>")
             if not sep:
+                self._wait_for("|>")
                 return
             marker += sep
             if marker not in self.boundaries:
