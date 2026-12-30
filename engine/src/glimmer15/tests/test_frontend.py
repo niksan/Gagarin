@@ -46,7 +46,9 @@ class FormatTest(unittest.TestCase):
                                 (dict(max_tokens=10, max_completion_tokens=6), 6)]:
             with self.assertRaises(Sent):
                 runner.complete(dict(request, **override))
-            params = json.loads(runner.proc.stdin.getvalue().splitlines()[-1])
+            line = runner.proc.stdin.getvalue().splitlines()[-1]
+            self.assertTrue(line.startswith('{"ids":['))
+            params = json.loads(line)
             self.assertEqual(params["max_tokens"], limit)
             self.assertIs(params["reuse"], False)
         for limit in [remaining + 1, -1, True, 1.5]:
@@ -173,6 +175,52 @@ class FormatTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             value({"type": "number"}, "1e999")
 
+    def test_prefix_ids_match_full_render_for_followups_and_edits(self):
+        from unittest.mock import Mock
+        fmt = ChatFormat(root, prefix_id_limit=32768)
+        fmt.tok = Mock(wraps=fmt.tok)
+        source = "Первая строка. 你好! <|eot|> 🙂\n" * 350
+        system = dict(role="system", content=source)
+        user = dict(role="user", content="Как дела?")
+        reply = dict(role="assistant", content="Хорошо.")
+        question = dict(role="user", content="А сейчас?")
+
+        def compare(messages, **kw):
+            fmt.tok.reset_mock()
+            expected = self.fmt.encode(messages, "high", **kw)
+            got = fmt.encode(messages, "high", **kw)
+            self.assertEqual(got, expected)
+            return sum(len(call.args[0]) for call in fmt.tok.encode.call_args_list)
+
+        self.assertGreater(compare([system, user]), len(source))
+        self.assertLess(compare([system, question]), 1024)
+        self.assertLess(compare([system, question, reply, user]), 1024)
+        self.assertGreater(compare([system, question, reply, user], date="2000-01-01"), len(source))
+        self.assertGreater(compare([system, question], policy=Policy(dict(tools=TOOLS))), len(source))
+        self.assertGreater(compare([dict(system, content="x" + source), question]), len(source))
+        self.assertGreater(compare([system, user], reuse=False), len(source))
+        self.assertGreater(compare([system, user]), len(source))
+        self.assertLess(compare([system, user]), 1024)
+        self.assertGreater(compare([system, user], images=[], reuse=False), len(source))
+
+    def test_prefix_ids_limit_and_fresh_history(self):
+        doc = [dict(role="user", content="abc 123 " * 2048)]
+        longer = [*doc, dict(role="assistant", content="yes"), dict(role="user", content="go")]
+        tiny = ChatFormat(root, prefix_id_limit=64)
+        self.assertEqual(tiny.encode(doc, "low"), self.fmt.encode(doc, "low"))
+        self.assertIsNone(tiny._prefix)
+        fmt = ChatFormat(root, prefix_id_limit=65536)
+        ids = fmt.encode(doc, "low")
+        ids[0] = 0
+        self.assertEqual(fmt.encode(longer, "low"), self.fmt.encode(longer, "low"))
+        self.assertIsNotNone(fmt._prefix)
+        vision = [dict(role="user", content=[dict(type="text", text="text" * 2048),
+                                           dict(type="image_url", image_url={"url": "test"})])]
+        urls = []
+        self.assertEqual(fmt.encode(vision, "low", images=urls), self.fmt.encode(vision, "low", images=[]))
+        self.assertEqual(urls, ["test"])
+        self.assertIsNone(fmt._prefix)
+
     def test_cuda_prefill_cap_is_opt_in(self):
         from types import SimpleNamespace
         from glimmer_serve import Runner
@@ -201,6 +249,22 @@ class FormatTest(unittest.TestCase):
         sent = runner.proc.stdin.getvalue().splitlines()
         self.assertTrue(json.loads(sent[0])["feedback"])
         self.assertEqual(sent[1:], ["stop"])
+        self.assertEqual(runner.read(), {"ready": True})
+
+    def test_disconnect_after_first_delta_does_not_duplicate_feedback(self):
+        from io import StringIO
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from glimmer_serve import Runner
+        runner = Runner.__new__(Runner)
+        runner.format = self.fmt
+        runner.proc = SimpleNamespace(stdin=StringIO(), poll=lambda: None)
+        runner.args = SimpleNamespace(max_tokens=1024, capacity=4096, reasoning_effort="high")
+        rows = iter([{"delta": [1]}, {"delta": [2]}, {"ids": [1, 2]}, {"ready": True}])
+        runner.read = lambda: next(rows)
+        with patch.object(Channels, "feed", side_effect=[None, BrokenPipeError]), self.assertRaises(BrokenPipeError):
+            runner.complete(dict(stream=True, messages=[dict(role="user", content="привет")]), lambda _: None)
+        self.assertEqual(runner.proc.stdin.getvalue().splitlines()[1:], ["next", "stop"])
         self.assertEqual(runner.read(), {"ready": True})
 
     def test_every_boundary(self):

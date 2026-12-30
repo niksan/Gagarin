@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Chat with a packed INT4 or GGUF target, image encoder and DFlash-2 assistant."""
 import argparse
+import hashlib
 import json
 import re
 import signal
@@ -8,6 +9,7 @@ import subprocess
 import sys
 import time
 import uuid
+from array import array
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -35,7 +37,7 @@ def add_prefill_stats(row):
 
 
 class ChatFormat:
-    def __init__(self, root):
+    def __init__(self, root, prefix_id_limit=0):
         target = root / "packed-int4"
         self.tok = Tokenizer.from_file(str(target / "tokenizer.json"))
         self.bos = json.loads((target / "tokenizer_config.json").read_text())["bos_token"]
@@ -45,8 +47,15 @@ class ChatFormat:
         env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True)
         env.globals["raise_exception"] = fail
         self.template = env.from_string(source)
+        self._prefix = None
+        self.prefix_id_limit = 0
+        if prefix_id_limit and self.tok.truncation is None and self.tok.padding is None:
+            tokens = self.tok.get_added_tokens_decoder()
+            markers = [tokens.get(self.tok.token_to_id(t)) for t in ("<|eot|>", "<|start|>")]
+            if all(t and t.special and not (t.lstrip or t.rstrip or t.single_word) for t in markers):
+                self.prefix_id_limit = prefix_id_limit
 
-    def encode(self, messages, effort, date=None, policy=None, images=None):
+    def encode(self, messages, effort, date=None, policy=None, images=None, reuse=True):
         if effort not in EFFORTS:
             fail("unsupported reasoning_effort")
         policy = policy or Policy({})
@@ -63,7 +72,37 @@ class ChatFormat:
             messages=messages, tools=policy.tools,
             reasoning_effort=effort, add_generation_prompt=True, bos_token=self.bos,
             current_date=date or datetime.now(timezone.utc).date().isoformat())
-        return self.tok.encode(text + policy.prefix, add_special_tokens=False).ids
+        return self._encode_text(text + policy.prefix, reuse and not images)
+
+    def _encode_text(self, text, reuse):
+        # Split only between two adjacent, atomic template control tokens.
+        # Keep the last question in the suffix so edits to it can reuse the
+        # whole document and the tool catalog. No cross-turn BPE guesses.
+        boundary = "<|eot|><|start|>"
+        pos = text.rfind(boundary) if reuse and self.prefix_id_limit else -1
+        if pos >= 0 and len(text) - pos < 1024:
+            earlier = text.rfind(boundary, 0, pos)
+            if earlier >= 4096 and pos - earlier < 1024:
+                pos = earlier
+        if pos < 4096:
+            self._prefix = None
+            return self.tok.encode(text, add_special_tokens=False).ids
+
+        end = pos + len("<|eot|>")
+        start = 0
+        prefix = None
+        if self._prefix is not None:
+            length, digest, cached = self._prefix
+            if length <= end and hashlib.sha256(text[:length].encode()).digest() == digest:
+                start, prefix = length, cached
+        ids = prefix.tolist() if prefix is not None else []
+        if start != end:
+            ids.extend(self.tok.encode(text[start:end], add_special_tokens=False).ids)
+            self._prefix = None
+            if len(ids) <= self.prefix_id_limit:
+                self._prefix = end, hashlib.sha256(text[:end].encode()).digest(), array("I", ids)
+        ids.extend(self.tok.encode(text[end:], add_special_tokens=False).ids)
+        return ids
 
     def decode(self, ids, policy=None):
         channels = Channels(policy or Policy({}), lambda delta: None)
@@ -105,7 +144,7 @@ class Runner:
     def __init__(self, args):
         self.args = args
         cmd = metal.command(args) if metal else self.cuda_command(args)
-        self.format = ChatFormat(args.model_dir)
+        self.format = ChatFormat(args.model_dir, args.capacity if getattr(args, "cache_prompt_ids", False) else 0)
         self.vision = None
         self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      text=True, bufsize=1)
@@ -168,7 +207,7 @@ class Runner:
         reuse = request.get("prefix_cache", True)
         if type(reuse) is not bool:
             fail("prefix_cache must be boolean")
-        ids = self.format.encode(request.get("messages"), effort, policy=policy, images=urls)
+        ids = self.format.encode(request.get("messages"), effort, policy=policy, images=urls, reuse=reuse)
         if urls:
             if metal:
                 fail("The experimental Metal runner accepts text only")
@@ -181,7 +220,7 @@ class Runner:
             limit = self.args.capacity - len(ids) - 16
         if limit < 1 or len(ids) + limit + 16 > self.args.capacity:
             fail("prompt and output exceed capacity minus 16 reserved tokens")
-        params = {}
+        params = {"ids": ids}
         for key in ("temperature", "top_k", "top_p", "min_p", "seed"):
             value = request.get(key)
             if value is None:
@@ -194,7 +233,7 @@ class Runner:
         # A closed SSE client must not keep the only CUDA slot decoding to
         # the end of a 512K window. The runner can stop between draft rounds.
         feedback = bool(policy.stops or (stream and not metal))
-        params.update(ids=ids, max_tokens=limit, stream=stream or feedback,
+        params.update(max_tokens=limit, stream=stream or feedback,
                       feedback=feedback, reuse=reuse)
         if metal:
             metal.prepare(params)
@@ -212,7 +251,7 @@ class Runner:
             payload, vision_stats = self.vision.features(images)
             if len(payload) != params["image_rows"] * 6656 * 2:
                 raise RuntimeError("unexpected image embedding size")
-        self.proc.stdin.write(json.dumps(params, allow_nan=False) + "\n")
+        self.proc.stdin.write(json.dumps(params, allow_nan=False, separators=(",", ":")) + "\n")
         row = self.read()
         if "error" in row:
             fail(row["error"])
@@ -388,6 +427,8 @@ def main():
         parser.add_argument("--bounded-prefix", action="store_true", help="Use sparse checkpoints plus recent edit checkpoints")
         parser.add_argument("--draft-pair-scale", type=float,
                             help="Experimental DFlash-2 token-pair score weight, 0 to 1 (default 1)")
+    parser.add_argument("--cache-prompt-ids", action="store_true",
+                        help="Cache one text-only tokenized prefix in RAM for repeated or extended conversations")
     parser.add_argument("--serial-sampling", action="store_true",
                         help="Disable DFlash-2 for requests with positive temperature")
     parser.add_argument("--no-draft", action="store_true", help="GGUF target alone, saves about 2.2 GiB")
