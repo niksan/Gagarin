@@ -418,13 +418,15 @@ def _mark_deep(v, tags: dict[str, str] = LITERAL_TAGS):
     return v
 
 
-def _has_tag(v, tags: dict[str, str] = LITERAL_TAGS) -> bool:
+def _has_tag(v, tags: dict[str, str], angle_only: bool) -> bool:
     if isinstance(v, str):
+        if angle_only and "<" not in v:
+            return False
         return any(tag in v for tag in tags)
     if isinstance(v, dict):
-        return any(_has_tag(x, tags) for x in v.values())
+        return any(_has_tag(x, tags, angle_only) for x in v.values())
     if isinstance(v, list):
-        return any(_has_tag(x, tags) for x in v)
+        return any(_has_tag(x, tags, angle_only) for x in v)
     return False
 
 
@@ -472,7 +474,10 @@ def mark_think_literals(messages: list[dict], tools: list[dict] | None, tags: di
     whether there was one (None: no change, the same objects back - a prompt without them renders as it always did).
     An assistant message whose content opens with a whole <think>...</think> block (clients that send the reasoning
     inline) keeps that one block as the model's markers, as before."""
-    if not _has_tag(messages, tags) and not _has_tag(tools, tags):
+    # All Qwen controls start with '<'. One probe rules out every tag in most strings, including
+    # large base64 images. Other vocabularies may have controls such as ｜role｜.
+    angle_only = all(tag.startswith("<") for tag in tags)
+    if not _has_tag(messages, tags, angle_only) and not _has_tag(tools, tags, angle_only):
         return messages, tools, False
     out = []
     own = {t: v for t, v in tags.items() if t not in TOOL_LITERAL_TAGS}     # what an assistant message keeps as written

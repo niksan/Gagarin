@@ -229,6 +229,33 @@ class QuotedToolCallCloser(unittest.TestCase):
     def special(self, tag):
         return self.tok.encode(tag, parse_special=True)
 
+    def test_plain_messages_skip_individual_tag_probes(self):
+        from serve.frontend import mark_think_literals
+
+        class Text(str):
+            probes = 0
+
+            def __contains__(self, value):
+                self.probes += 1
+                return super().__contains__(value)
+
+        body = Text("обычный текст " * 1000)
+        msgs = [{"role": "user", "content": body}]
+        marked, _, changed = mark_think_literals(msgs, None, self.tags)
+        self.assertIs(marked, msgs)
+        self.assertFalse(changed)
+        self.assertLessEqual(body.probes, 1)
+
+    def test_other_control_openers_and_overlapping_literals_in_tools(self):
+        from serve.frontend import literal_tags, mark_think_literals, unmark_think_literals
+        tags = literal_tags(["[stop]", "[stop]+", "｜role｜"])
+        for text in ("quoted [stop]+", "quoted ｜role｜", "quoted </think>"):
+            tools = [{"function": {"description": text}}]
+            _, marked, changed = mark_think_literals([], tools, tags)
+            self.assertTrue(changed)
+            self.assertEqual(unmark_think_literals(marked[0]["function"]["description"], tags),
+                             (text, [(7, len(text))]))
+
     def test_every_tool_tag_a_user_quotes_stays_text(self):
         # 0.1.44: <tool_call>, <tool_response> and </tool_response> are type 4 like </tool_call> (47Hunter47, #2026)
         for role in ("user", "system", "tool"):

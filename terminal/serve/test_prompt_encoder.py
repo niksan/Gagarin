@@ -114,6 +114,28 @@ class Served(unittest.TestCase):
         self.assertGreater(svc.prompts.last_reused, len(turn2[0]["content"]))
         self.assertEqual(len(svc.prompts.entries), 2)           # turn 3 replaced turn 2, the other one stayed
 
+    def test_shared_prefix_reads_the_prepared_ids_without_replacing_them(self):
+        from unittest.mock import patch
+        tok = ThinkTokenizer()
+        template = ChatTemplate(ROOT / "tests/data/qwen4/chat_template.jinja")
+        svc = Service(MockEngine(tok, "ok"), tok, template)
+        svc.set_family("qwen4")
+        msgs = [{"role": "user", "content": "文 " * 2048 + "quoted </think>"},
+                {"role": "assistant", "content": "ok"},
+                {"role": "user", "content": "again <|im_start|> and one more question"}]
+        ids = svc.encode_prompt(msgs, None, {})
+        cached = svc.prompts
+        entries = cached.entries
+        for spec in ({"messages": 2}, {"message": 2, "chars": 20}):
+            svc.prompts = None
+            expected = svc.resolve_prefix(spec, msgs, None, {}, ids)
+            self.assertGreater(expected["tokens"], 4096)
+            svc.prompts = cached
+            with patch.object(tok, "encode_marked", wraps=tok.encode_marked) as encode:
+                self.assertEqual(svc.resolve_prefix(spec, msgs, None, {}, ids), expected)
+            self.assertIs(cached.entries, entries)
+            self.assertLess(sum(len(c.args[0]) for c in encode.call_args_list), 256)
+
     def test_a_refused_prompt_is_not_kept(self):
         svc = self.service(max_context=4096)
         svc.fit_max_tokens = False   # the strict mode refuses an over-long max_tokens (the default now shortens it)

@@ -5987,6 +5987,9 @@ class Service:
         prompts without adding or replacing one."""
         marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals)
         prompt = self.render_prompt(marked, marked_tools, kwargs)
+        return self._encode_rendered(prompt, changed, store)
+
+    def _encode_rendered(self, prompt, changed, store):
         plain = ()
         if changed:
             prompt, plain = unmark_think_literals(prompt, self.literals)
@@ -6304,6 +6307,8 @@ class Service:
         what = ",".join(f"{k}={v}" for k, v in spec.items())
 
         def lcp(a, b):
+            if len(a) <= len(b) and a == b[:len(a)]:
+                return len(a)
             n = 0
             for x, y in zip(a, b):
                 if x != y:
@@ -6328,10 +6333,9 @@ class Service:
             cut = text.find(self.PREFIX_END)
             if cut >= 0:
                 text = text[:cut]
-            if changed:
-                text, plain = unmark_think_literals(text, self.literals)
-                return self.tok.encode(text, parse_special=True, plain=plain)
-            return self.tok.encode(text, parse_special=True)
+            # Reuse the full prompt's special-token boundaries, leaving its cache entry intact.
+            # The encoder rechecks plain spans and tokenizes the tail at the new cut.
+            return self._encode_rendered(text, changed, store=False)
 
         def safe_head_ids(msgs):
             """head_ids, but a prefix the chat template will not render alone is no reason to refuse the request (#8183, #8370, #8420): Qwen's templates raise "No user query found in messages." for a
