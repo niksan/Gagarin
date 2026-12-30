@@ -964,10 +964,15 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
             elif kind == "tool_result":
                 # A tool's image (Claude Code's Read of a picture) reaches the encoder like a user's, as the OpenAI
                 # path's tool messages already do; a text-only result is one string, as before.
-                messages.append({"role": "tool", "content": _parts_of(_check_parts(
-                    _tool_references(block.get("content"), deferred),
-                    f"messages[{i}].content[{j}].content", TEXT_PARTS + IMAGE_PARTS)),
-                                 "_call_id": block.get("tool_use_id")})
+                result = _parts_of(_check_parts(_tool_references(block.get("content"), deferred),
+                                                f"messages[{i}].content[{j}].content", TEXT_PARTS + IMAGE_PARTS))
+                if block.get("is_error") is True:
+                    # Templates have no failure bit. Keep images and mark the failure in the text.
+                    if isinstance(result, list):
+                        result = [{"type": "text", "text": "Error: "}, *result]
+                    else:
+                        result = "Error: " + result if result else "Error"
+                messages.append({"role": "tool", "content": result, "_call_id": block.get("tool_use_id")})
         if text or calls or reasoning or parts:
             # an image sent beside tool results stays in this turn instead of being dropped
             out = {"role": m["role"], "content": _parts_of(parts) if _has_image(parts) else "".join(text)}
@@ -1750,6 +1755,8 @@ def coerce_value(value: str, declared, notes: list | None = None):
         if notes is not None:
             notes.append("a damaged JSON " + ("array" if isinstance(v, list) else "object") + " argument was read as written")
         return v
+    if isinstance(v, float) and not math.isfinite(v):
+        return value
     if isinstance(v, str) and (_declares(declared, "array") or _declares(declared, "object")) and v.lstrip().startswith(("[", "{")):
         try:
             return json.loads(v)

@@ -1,8 +1,17 @@
-"""Moved unchanged out of serve/server.py (file split, cleanup step 5): the Anthropic part. `serve.server` imports these names back,
-so every caller and test still reaches them as `serve.server.<name>`."""
+"""Anthropic Messages response formatting and stream collection."""
 from __future__ import annotations
 
 import json
+
+
+PING_FRAME = b'event: ping\ndata: {"type": "ping"}\n\n'
+
+
+def tool_use_id(call_id):
+    """Use Anthropic's prefix only on the wire. Request IDs are matched verbatim."""
+    if isinstance(call_id, str) and call_id.startswith("call_"):
+        return "toolu_" + call_id[5:]
+    return call_id
 
 
 def anthropic_collect(events) -> dict:

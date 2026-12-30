@@ -905,6 +905,37 @@ def write_uniform_profile(path, n_layer: int = 40, n_expert: int = 256) -> None:
             f.write(struct.pack("<%di" % n_expert, *table[l]))
 
 
+# The calibrated STRP v1 ranking from Strata 67f7ff817 (Qwen4-35B-A3B, ordered by hit probability).
+# Like write_uniform_profile, it covers all 40 x 256 pairs and includes the inverse slot table.
+STRP_PROFILE_ENV = "STRATA_QWEN4_STRP_PROFILE"
+CALIBRATED_PROFILE_FILE = Path(__file__).resolve().parents[1] / "data" / "qwen4_strp_ranks.bin"
+_CALIBRATED_SHA256 = "0e0001755c0483faeab341816dbc47e98e0cfc465b4e1d64530f6e43b8b5a628"
+_STOCK_PROFILE_SHA256 = {
+    "2d2b771dcf90d3a9d56b0ebb4180717eade94adbf4392308dfe90782040a292c",  # write_uniform_profile (interleaved)
+    "b4b6390adf9b89a3f81683632b1d36ad6cce1390d49ba7457a95f330b024ee36",  # older GGUF packs (layer-major)
+}
+
+
+def _profile_sha256(path: Path) -> str | None:
+    """Match the whole file, including the inverse table. Learned ranks can have the same size and header."""
+    import hashlib
+    size = 24 + 40 * 256 * 8
+    try:
+        if path.resolve(strict=True) != path.absolute() or not path.is_file() or path.stat().st_size != size:
+            return None
+        with path.open("rb") as f:
+            return hashlib.sha256(f.read(size + 1)).hexdigest()
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def calibrated_gguf_profile(profile: Path) -> Path | None:
+    """Select the bundled ranking only for an exact stock profile. Neither file is ever written."""
+    if _profile_sha256(profile) in _STOCK_PROFILE_SHA256 and _profile_sha256(CALIBRATED_PROFILE_FILE) == _CALIBRATED_SHA256:
+        return CALIBRATED_PROFILE_FILE
+    return None
+
+
 #: Qwen4's KV is small (10 attention layers, 2 KV heads: 0.67 GiB at 32K in fp16, 2.7 GiB at 128K), so streaming it to RAM does not pay below 64K: measured on an A6000 held to a 12 GB budget,
 #: UD-Q4_K_XL at 32K, --kv-resident 16384 gave 160 more expert slots (3,660 to 3,820) but cost 17 % of the prefill speed (2,719 to 2,243 tok/s, fp16 K/V).  The Unsloth rule applies from 64K up.
 KV_RESIDENT_MIN_CTX = 65536
@@ -993,6 +1024,20 @@ def build_of_model_name(model_name: str | None) -> str | None:
         if low == TAG + b.lower():
             return b
     return None
+
+
+def build_of_config(cfg, args=None) -> str | None:
+    """Resolve renamed Qwen4 profiles from their actual model argument (#8403)."""
+    cfg = cfg if isinstance(cfg, dict) else {}
+    named = build_of_model_name(cfg.get("model_name"))
+    if named:
+        return named
+    path = model_arg(args if args is not None else cfg.get("args"))
+    build = build_of_file(path) or build_of_gguf_file(path)
+    if build is None and str(path or "").lower().endswith(".gguf"):
+        # An imported trunk uses the GGUF engine even without a catalog name.
+        return GGUF_BUILD
+    return build
 
 
 def build_of_file(path) -> str | None:

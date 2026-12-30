@@ -123,6 +123,61 @@ class AnthropicToolResults(unittest.TestCase):
         self.assertEqual(got[0], "RESULT_FROM_SLOW")
         self.assertEqual([p.get("type") for p in got[1]], ["text", "image"])
 
+    def test_is_error_reaches_model_without_mutating_parallel_results(self):
+        for content, expected in (("bad path", "Error: bad path"), (None, "Error"),
+                                  ([{"type": "text", "text": "not found"}], "Error: not found")):
+            with self.subTest(content=content):
+                raw = history()
+                raw[2]["content"][0].update(is_error=True, content=content)
+                before = copy.deepcopy(raw)
+                self.assertEqual(results(raw), ["RESULT_FROM_SLOW", expected])
+                self.assertEqual(raw, before)
+
+    def test_error_keeps_tool_image(self):
+        image = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AA=="}}
+        raw = history()
+        raw[2]["content"][0].update(is_error=True, content=[image])
+        got = results(raw)[1]
+        self.assertEqual(got[0]["text"].strip(), "Error:")
+        self.assertEqual(got[1]["type"], "image")
+
+    def test_messages_ping_and_tool_id(self):
+        from serve.frontend import Event, ToolCall
+        tok = ByteTokenizer()
+        svc = Service(MockEngine(tok, "ok", max_context=4096), tok, TEMPLATE)
+
+        def run(*args, **kwargs):
+            yield "ping", None
+            yield "event", Event("tool_call", call=ToolCall("Grep", {"pattern": "foo"}, "call_abcdef"))
+            yield "done", {"finish": "stop", "completion_tokens": 1}
+
+        svc.run = run
+        httpd = serve(svc, port=0)
+        try:
+            for stream in (False, True):
+                with self.subTest(stream=stream):
+                    conn = http.client.HTTPConnection("127.0.0.1", httpd.server_address[1], timeout=10)
+                    try:
+                        conn.request("POST", "/v1/messages", json.dumps({
+                            "model": "x", "messages": history(), "max_tokens": 16,
+                            "stream": stream}), {"Content-Type": "application/json"})
+                        response = conn.getresponse()
+                        body = response.read()
+                    finally:
+                        conn.close()
+                    self.assertEqual(response.status, 200, body)
+                    self.assertEqual(response.headers.get_content_charset(), "utf-8")
+                    if stream:
+                        self.assertIn(b'event: ping\ndata: {"type": "ping"}\n\n', body)
+                        blocks = [json.loads(line[6:])["content_block"] for line in body.splitlines()
+                                  if line.startswith(b"data: ") and b'"content_block_start"' in line]
+                    else:
+                        blocks = json.loads(body)["content"]
+                    self.assertEqual(blocks[0]["id"], "toolu_abcdef")
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
     def test_http_engine_receives_the_ordered_prompt(self):
         tok = ByteTokenizer()
         engine = MockEngine(tok, "ok", max_context=4096)
