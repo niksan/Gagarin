@@ -203,6 +203,12 @@ draft projections that will leave the draft window before any snapshot or
 proposal can use them. `draft_skipped` counts those rows. Set
 `GLIMMER_NO_DRAFT_SKIP=1` to compute all draft rows for comparison.
 
+The HTTP check `tests/test_serve_e2e.py` reads the capacity from
+`/health`. For a server started with `--bounded-prefix` at 256K or less,
+pass that flag to the check as well. With sparse checkpoints the test
+primes the cache after a cold control and checks the last eligible pass
+boundary before comparing warm and cold answers.
+
 To check continuation, an edited record, a different document and cold
 controls with the packed model, stop other servers and run from this
 directory with `MODEL_DIR` pointing to the model root.

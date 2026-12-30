@@ -104,6 +104,23 @@ def request(url, messages, stream=False, **kwargs):
 
 @unittest.skipUnless(__name__ == "__main__" or os.getenv("GLIMMER_TEST_URL"), "needs a live model")
 class Live(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        with urlopen(url + "/health", timeout=30) as resp:
+            cls.sparse = bounded_prefix or json.load(resp)["capacity"] > 262144
+
+    def minimum_hit(self, pre, tolerance):
+        if not self.sparse:
+            return pre["n"] - tolerance
+        # The last prompt checkpoint is a whole pass boundary with at
+        # least 128 tokens left. Adaptive prefill uses 256 near the end.
+        width = pre["prefill"]
+        if pre.get("adaptive_prefill"):
+            width = min(width, 256)
+        boundary = (pre["n"] - 128) // width * width
+        self.assertGreater(boundary, 0)
+        return boundary
+
     def call(self, *args, **kwargs):
         return request(url, *args, **kwargs)
 
@@ -131,7 +148,7 @@ class Live(unittest.TestCase):
                     value = {"Paris": "31 units, verification code PX9287"}[args["city"]]
                     result = dict(role="tool", tool_call_id=msg["tool_calls"][0]["id"], content=value)
                     final, reason, warm = self.call([QUESTION, msg, result], **opts)
-                    self.assertGreaterEqual(warm["cached_tokens"], pre["n"] - 8)
+                    self.assertGreaterEqual(warm["cached_tokens"], self.minimum_hit(pre, 8))
                     self.assertEqual(reason, "stop")
                     self.assertIn("PX9287", final["content"])
                     ref, cold_reason, _ = self.call([QUESTION, msg, result], prefix_cache=False, **opts)
@@ -177,11 +194,19 @@ class Live(unittest.TestCase):
         self.assertTrue(2000 <= cold["n"] <= 4096)
         self.assertEqual(cold["cached_tokens"], 0)
         for prompt, value in [(more, "37"), (other, "63"), (other, "63")]:
+            pre = cold
+            if self.sparse:
+                # The previous cold control invalidates sparse checkpoints
+                # and stores none. Prime with writes on before measuring.
+                primed, _, pre = self.call(first, **opts)
+                self.assertEqual(pre["cached_tokens"], 0)
+                self.assertEqual(primed, msg)
             m, f, warm = self.call(prompt, **opts)
             ref, reason, clean = self.call(prompt, prefix_cache=False, **opts)
             self.assertEqual((m, f), (ref, reason))
             self.assertIn(value, m["content"])
-            self.assertGreater(warm["cached_tokens"], cold["n"] - 32)
+            self.assertEqual(clean["cached_tokens"], 0)
+            self.assertGreaterEqual(warm["cached_tokens"], self.minimum_hit(pre, 31))
             self.assertLess(warm["prefill_ms"], clean["prefill_ms"] / 2)
 
     def test_sampling_and_stop(self):
@@ -232,12 +257,16 @@ class Live(unittest.TestCase):
 url = os.getenv("GLIMMER_TEST_URL", "http://127.0.0.1:18000")
 min_decode = 0
 expect_sample_dflash = False
+bounded_prefix = False
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--url", default=url)
     parser.add_argument("--min-decode", type=float, default=0)
     parser.add_argument("--expect-sample-dflash", action="store_true")
+    parser.add_argument("--bounded-prefix", action="store_true",
+                        help="Server uses sparse checkpoints even at up to 256K")
     args, remaining = parser.parse_known_args()
+    bounded_prefix = args.bounded_prefix
     expect_sample_dflash = args.expect_sample_dflash
     url, min_decode = args.url, args.min_decode
     unittest.main(argv=[__file__, *remaining], verbosity=2)
