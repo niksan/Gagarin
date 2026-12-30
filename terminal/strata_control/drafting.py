@@ -976,25 +976,28 @@ def card_vram_mib(cfg: dict[str, Any], backend: str | None, archs: Any = None) -
         arch = first_arch(archs)
         if arch == "sm_121" or arch in IGPU_ARCHS:
             return None
-        from strata_control import gpu_roles
+        from strata_control import gpu_roles, plan_reads
         roles, _ = gpu_roles.saved_roles(cfg)
         raw = cfg.get("gpu")
         numbers = [int(str(x).strip()) for x in (raw if isinstance(raw, (list, tuple)) else str(raw).split(",")) if raw not in (None, "") and str(x).strip() != ""]
         indices = numbers if (roles is None or numbers) else list(gpu_roles.engine_order(roles))
         if len(indices) > 1:
             return None
-        from serve.telemetry import gpu_reader
-        reader = gpu_reader((indices or [0])[0], amd=(backend == "hip"))
-        if not reader.ok():
-            return None
-        from serve import telemetry as _tm
-        if isinstance(reader, _tm._Metal):                   # (M2) a Mac's total is the Metal working set: no live registry read for it
-            total = _tm.metal_working_set()
-            return float(int(total) >> 20) if total else None
-        total = reader.read().get("mem_total")
-        return float(int(total) >> 20) if total else None
+        return plan_reads.probe(_probe_vram_mib, (indices or [0])[0], backend == "hip")
     except Exception:                                    # noqa: BLE001 - an unreadable card means "not known to be resident"
         return None
+
+
+def _probe_vram_mib(index: int, amd: bool) -> float | None:
+    from serve import telemetry
+    reader = telemetry.gpu_reader(index, amd=amd)
+    if not reader.ok():
+        return None
+    if isinstance(reader, telemetry._Metal):             # a Mac's total is the Metal working set
+        total = telemetry.metal_working_set()
+    else:
+        total = reader.read().get("mem_total")
+    return float(int(total) >> 20) if total else None
 
 
 def drafter_ready(data_dir: str | Path | None, model_name: str | None = None, backend: str | None = None,

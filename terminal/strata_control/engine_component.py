@@ -49,7 +49,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
-from strata_control import acquisition, longpath
+from strata_control import acquisition, longpath, plan_reads
 from strata_control.targets import BACKEND_MATRIX, backend_supported, host_platform
 
 SCHEMA_VERSION = 2
@@ -586,6 +586,10 @@ def detect_backend(environ=None) -> tuple[str | None, str]:
     chosen = saved_backend(environ)
     if chosen:
         return chosen, "saved choice"
+    return plan_reads.probe(_probe_backend)
+
+
+def _probe_backend() -> tuple[str | None, str]:
     if host_platform().startswith("macos"):
         return "metal", "platform"
     # Windows: the display adapters are the machine's own statement about which cards it has, so they decide first. A leftover
