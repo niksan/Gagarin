@@ -213,6 +213,29 @@ class Entrypoint(unittest.TestCase):
         self.assertFalse((install / "strata-q2_0.json").exists())          # card 3 -> 1: made again from the files
         self.assertTrue((install / "strata-iq3_s.json").exists())          # already card 1: kept
 
+    def test_gpu_change_preserves_unrelated_runs_and_broken_configs(self):
+        install = self.tmp / "data" / "install"
+        install.mkdir(parents=True)
+        for tag in ("qwen4-35b-a3b-balanced", "other-balanced", "q2_0"):
+            (install / f"strata-{tag}.json").write_text('{"gpu": 3, "args": []}')
+        (install / "strata-bad.json").write_text("not json")
+        p = self.start(FAMILY="qwen4-35b-a3b", MODEL="Balanced", GPU="1")
+        self.wait_for("--show-key")
+        self.stop(p)
+        self.assertFalse((install / "strata-qwen4-35b-a3b-balanced.json").exists())
+        for tag in ("other-balanced", "q2_0", "bad"):
+            self.assertTrue((install / f"strata-{tag}.json").exists(), tag)
+
+    def test_invalid_gpu_settings_leave_existing_configs_alone(self):
+        install = self.tmp / "data" / "install"
+        install.mkdir(parents=True)
+        config = install / "strata-q2_0.json"
+        config.write_text('{"gpu": 3, "args": []}')
+        r = subprocess.run([SH, str(self.script)], env=self.env(MODEL="Q2_0", GPU="1", GPU_ROLES="0=main"),
+                           capture_output=True, timeout=30)
+        self.assertEqual(r.returncode, 2)
+        self.assertTrue(config.exists())
+
     def test_all_cards_leaves_the_saved_run_settings_alone(self):
         install = self.tmp / "data" / "install"
         install.mkdir(parents=True)
