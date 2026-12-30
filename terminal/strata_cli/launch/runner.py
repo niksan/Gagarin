@@ -32,7 +32,7 @@ from typing import Any, Callable
 from strata_cli.launch import access as acc
 from strata_cli.launch import modelstate
 from strata_cli.launch import settings as S
-from strata_cli.launch.catalog import Catalog, CatalogUnavailable, pick_row
+from strata_cli.launch.catalog import Catalog, CatalogUnavailable, pick_row, plan_snapshot
 from strata_cli.launch.custom import custom_alias
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -945,7 +945,7 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
         if effort:
             cfg.update(qwen4_family.effort_keys(effort))                  # the level, the plain switch beside it and the word that says the switch is this launch's own (serve/qwen4_kind.py _config_level)
         cfg.pop("mtp", None)
-        q4_build = qwen4_family.build_of_model_name(cfg.get("model_name")) or qwen4_family.build_of_file(qwen4_family.model_arg(cfg.get("args")))
+        q4_build = qwen4_family.build_of_config(cfg)
         asked_mtp = s.mtp or {"off": "off", "mtp": "on"}.get(str(s.drafting or ""))       # `--drafting off|mtp` (the Docker image's DRAFTING, the launcher's drafter choice) is the same question for Qwen4: its drafter IS the MTP layer, so off clears the key and the mode word too (it used to leave the stale sidecar key to start `--mtp ... --spec 3`)
         mtp_word = asked_mtp if qwen4_family.mtp_ready(q4_build, cfg.get("backend")) else "off"       # a .strata build on the standalone host: the engine takes no MTP yet, so no key (STRATA_BUILD_FLAG_READY); on a Mac it does
         if mtp_word == "off":
@@ -957,7 +957,7 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
                 cfg[qwen4_family.MTP_CONFIG_KEY] = str(found)
         if mtp_word in ("on", "auto") and cfg.get(qwen4_family.MTP_CONFIG_KEY):
             cfg[qwen4_family.MTP_MODE_KEY] = "on" if mtp_word == "on" else "auto"
-        if s.loop == "off" or not qwen4_family.loop_ready(qwen4_family.build_of_model_name(cfg.get("model_name")), cfg.get("backend")):      # (coming for this build on this backend: an old config's key and flags go too) the Loop adapter (off by default): the key holds the file's path only when it is on; serve makes the engine flags from it
+        if s.loop == "off" or not qwen4_family.loop_ready(q4_build, cfg.get("backend")):      # (coming for this build on this backend: an old config's key and flags go too) the Loop adapter (off by default): the key holds the file's path only when it is on; serve makes the engine flags from it
             cfg.pop(qwen4_family.LOOP_CONFIG_KEY, None)
             if isinstance(cfg.get("args"), list):            # (setup also writes `--loop-adapter FILE --loop-passes N --loop-coda C --loop-direct-t1` into the arguments: off takes them all out)
                 cargs2 = [str(a) for a in cfg["args"]]
@@ -970,7 +970,7 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
             found_loop = qwen4_family.find_file(qwen4_family.LOOP_FILE, qwen4_family.model_arg(cfg.get("args")))
             if found_loop is not None:
                 cfg[qwen4_family.LOOP_CONFIG_KEY] = str(found_loop)
-        if cfg.get(qwen4_family.LOOP_CONFIG_KEY) and qwen4_family.loop_ready(qwen4_family.build_of_model_name(cfg.get("model_name")), cfg.get("backend")):
+        if cfg.get(qwen4_family.LOOP_CONFIG_KEY) and qwen4_family.loop_ready(q4_build, cfg.get("backend")):
             cfg[qwen4_family.LOOP_DIRECT_CONFIG_KEY] = True       # the server's own option (thinking off: loop_passes=1), never an engine flag
         else:
             cfg.pop(qwen4_family.LOOP_DIRECT_CONFIG_KEY, None)
@@ -1734,7 +1734,7 @@ class Runner:
             if path is None:
                 return False
             cfg = read_config(path)
-            if not q4.is_gguf_build(q4.build_of_model_name(cfg.get("model_name"))):
+            if not q4.is_gguf_build(q4.build_of_config(cfg)):
                 return False                                 # the .strata tiers: their install already holds the layer, untouched
             key = cfg.get(q4.MTP_CONFIG_KEY)
             metal = str(cfg.get("backend") or "").lower() == "metal"      # a Mac: the Metal layout (rt + mtp-q2_0.gguf + the MTP.strata); CUDA / HIP: the mtp-rt runtime (dense.bin)
@@ -2785,9 +2785,23 @@ class Runner:
             return None
 
     # ---- 4. tuning
+    def tuning_applies(self) -> bool:
+        """The launch can run "strata tune auto" for this model: the standard engines and the Qwen4 GGUF builds (UD-IQ3_XXS ...; the same tune works on their profile).
+        Not Hy4-Flash, Inkling-2-Mini, Ling or the Qwen4 .strata builds: they have no tuning settings."""
+        if S.is_hy4_gguf(self.s):
+            return False
+        if self.is_qwen4():
+            from strata_control import qwen4_family
+            return qwen4_family.is_gguf_build(self.s.model)
+        return not self.is_native_strata_family()
+
     def tune(self) -> None:
         s = self.s
-        if s.tune == "skip" or self.is_native_strata_family() or S.is_hy4_gguf(s):   # Hy4-Flash and Inkling-2-Mini have no Qwen tuning knobs
+        if s.tune == "skip":
+            return
+        if not self.tuning_applies():                        # Hy4-Flash, Inkling-2-Mini, Ling and the Qwen4 .strata builds have no tuning knobs (#R1: it used to return here without a word and the launch went on as if tuned)
+            if s.family not in ("hy4-flash", "inkling-2-mini"):
+                self.emit("tune", "Tuning skipped: this model has no tuning settings.", 100)
             return
         from strata_control import presets
         if not self.retune:
@@ -3562,6 +3576,10 @@ class Runner:
         return out
 
     def plan(self) -> dict:
+        with plan_snapshot(self.catalog):
+            return self._plan()
+
+    def _plan(self) -> dict:
         s = self.s
         self.keep_saved_off()                                # the plan names the drafter the start will run
         self.keep_saved_word()

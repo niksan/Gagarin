@@ -14,7 +14,10 @@ import json
 import os
 import re
 import sys
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
+from functools import wraps
 from pathlib import Path
 from typing import Any
 
@@ -364,6 +367,35 @@ def intel_arc_cards(root: str = "/sys/class/drm") -> list[dict]:
     return cards
 
 
+# A single plan asks for the same catalog from validation, disk sizing,
+# vision and the download estimate. Do not retain this data for a launch
+# or another preview, even if they share a Catalog instance.
+_plan_reads = ContextVar("strata_plan_reads", default=None)
+
+
+@contextmanager
+def plan_snapshot(catalog):
+    token = _plan_reads.set((catalog, {}))
+    try:
+        yield
+    finally:
+        _plan_reads.reset(token)
+
+
+def _once_per_plan(method):
+    @wraps(method)
+    def read(self, *args, **kwargs):
+        scope = _plan_reads.get()
+        # Explicit hardware/own-file rows describe another view.
+        if not scope or scope[0] is not self or args or kwargs:
+            return method(self, *args, **kwargs)
+        cache = scope[1]
+        if method not in cache:
+            cache[method] = method(self)
+        return cache[method]
+    return read
+
+
 class Catalog:
     """setup.py's tables through strata_mcp's `Strata` object (the app's own catalog code)."""
 
@@ -444,6 +476,7 @@ class Catalog:
                         os=str(hw.get("os") or ""), avx2=(hw.get("cpu") or {}).get("avx2"), raw=hw,
                         engine_vendor=self.engine_vendor(hw))
 
+    @_once_per_plan
     def installed_backend(self) -> str | None:
         """The installed engine's backend (cuda, hip, sycl, cpu, metal), None when there is no usable engine yet."""
         try:
@@ -481,6 +514,7 @@ class Catalog:
         return gpu_fit.pick_vendor(list(hw.get("gpus") or []), chosen or self.installed_backend())
 
     # ---- the tables
+    @_once_per_plan
     def tables(self):
         models, families, contexts, source = self.strata.tables()
         return models, families, list(contexts), source
@@ -507,6 +541,7 @@ class Catalog:
     def recommendation(self, hw: dict | None = None) -> dict:
         return self.strata.recommend(hw or self.hardware())
 
+    @_once_per_plan
     def rows(self, hw: dict | None = None, own: tuple[str, str] | None = None) -> list[ModelRow]:
         """The model list for this computer. `own`: (family, model) of the files in the person's own folder (apply_disk: no download for it)."""
         hw = hw or self.hardware()
@@ -879,6 +914,7 @@ class Catalog:
             return True
         return not (gone & {"weights", "pack"})
 
+    @_once_per_plan
     def data_dir_choice(self) -> tuple[Path, str]:
         """(the data folder, where it came from): the person's own setting, the desktop app's folder, a Documents/Strata that holds models,
         else the default beside the install. The same rule for every command."""
