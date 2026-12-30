@@ -1,15 +1,44 @@
 #include "request.hpp"
 #include <nlohmann/json.hpp>
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <numeric>
 
 namespace glimmer {
+// A long list of IDs dominates request parsing. For the compact form
+// emitted by glimmer_serve, read decimal IDs straight into their final
+// storage. Any other spelling goes through the normal JSON parser.
+static size_t leading_ids(const std::string& line,int capacity,int vocab,std::vector<int>& ids){
+    constexpr char prefix[]=R"({"ids":[)";
+    if(line.size()<4096 || line.compare(0,sizeof(prefix)-1,prefix)!=0)return 0;
+    ids.clear();
+    auto p=line.data()+sizeof(prefix)-1,end=line.data()+line.size();
+    while(p<end && ids.size()<size_t(capacity)){
+        unsigned id;
+        auto [next,error]=std::from_chars(p,end,id);
+        if(error!=std::errc{} || next==end || (*p=='0' && next-p>1) || id>=unsigned(vocab))return 0;
+        ids.push_back(int(id));
+        if(*next==']' && end-next>=2 && next[1]==',')return size_t(next+2-line.data());
+        if(*next!=',')return 0;
+        p=next+1;
+    }
+    return 0;
+}
+
 bool parse_request(const std::string& line,int capacity,int vocab,
                    std::vector<int>& ids,int& tokens,Options* options) {
     using json=nlohmann::json;
     if(line.size()>size_t(capacity)*16+256) return false;
-    auto j=json::parse(line,nullptr,false);
+    auto offset=leading_ids(line,capacity,vocab,ids);
+    json j;
+    if(offset){
+        j=json::parse("{"+line.substr(offset),nullptr,false);
+        // Keep the JSON library's treatment of duplicate object keys.
+        if(!j.is_object() || j.contains("ids"))offset=0;
+        else j["ids"]=nullptr;
+    }
+    if(!offset)j=json::parse(line,nullptr,false);
     if(!j.is_object() || (!options && j.size()!=2) || !j.contains("ids") || !j.contains("max_tokens"))
         return false;
     if(options){
@@ -34,14 +63,17 @@ bool parse_request(const std::string& line,int capacity,int vocab,
     }
     auto& input=j.at("ids");
     auto& limit=j.at("max_tokens");
-    if(!input.is_array() || input.empty() || !limit.is_number_unsigned() ||
+    if((!offset && (!input.is_array() || input.empty())) || !limit.is_number_unsigned() ||
        limit.get<uint64_t>()<1 || capacity<=16 || limit.get<uint64_t>()>uint64_t(capacity-16)) return false;
     tokens=limit.get<int>();
-    if(input.size()+tokens+16>size_t(capacity)) return false;
-    ids.clear();
-    for(auto& id:input){
-        if(!id.is_number_unsigned() || id.get<uint64_t>()>=uint64_t(vocab)) return false;
-        ids.push_back(id.get<int>());
+    if((offset?ids.size():input.size())+tokens+16>size_t(capacity)) return false;
+    if(!offset){
+        ids.clear();
+        ids.reserve(input.size());
+        for(auto& id:input){
+            if(!id.is_number_unsigned() || id.get<uint64_t>()>=uint64_t(vocab)) return false;
+            ids.push_back(id.get<int>());
+        }
     }
     if(options && options->image_rows){
         // Negative IDs never arrive from the wire. They index normalized BF16
@@ -60,7 +92,13 @@ int Options::sample(const std::vector<float>& logits){
     auto better=[&](int a,int b){
         return logits[a]==logits[b]?a<b:logits[a]>logits[b];
     };
-    if(top_k && size_t(top_k)<ids.size()){
+    // With nucleus sampling the kept IDs must be sorted anyway. For
+    // small k a heap avoids partitioning and rewriting the full vocabulary.
+    const bool sorted=top_p<1 && top_k>0 && top_k<=256 && size_t(top_k)<ids.size();
+    if(sorted){
+        std::partial_sort(ids.begin(),ids.begin()+top_k,ids.end(),better);
+        ids.resize(top_k);
+    }else if(top_k && size_t(top_k)<ids.size()){
         std::nth_element(ids.begin(),ids.begin()+top_k,ids.end(),better);
         ids.resize(top_k);
     }
@@ -69,7 +107,7 @@ int Options::sample(const std::vector<float>& logits){
         double cutoff=peak+temperature*std::log(min_p);
         ids.erase(std::remove_if(ids.begin(),ids.end(),[&](int i){return logits[i]<cutoff;}),ids.end());
     }
-    if(top_p<1)std::sort(ids.begin(),ids.end(),better);
+    if(top_p<1 && !sorted)std::sort(ids.begin(),ids.end(),better);
     std::vector<double> cdf;
     cdf.reserve(ids.size());
     double total=0;

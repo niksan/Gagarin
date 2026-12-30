@@ -1,5 +1,6 @@
 #include "runner/request.hpp"
 #include "runner/control.hpp"
+#include <algorithm>
 #include <iostream>
 #include <stdexcept>
 
@@ -65,6 +66,42 @@ int main() try {
             throw std::runtime_error("options reset");
         for(int i=0;i<32;i++)
             if(options.sample({1,2,5,4})!=2)throw std::runtime_error("sample filter");
+    }
+
+    // The CUDA frontend writes a compact leading array. Validate it as
+    // strictly as arbitrary JSON, even when it contains thousands of IDs.
+    std::string packed=R"({"ids":[0)";
+    for(int i=1;i<4096;i++)packed+=",12345";
+    auto request=[&](std::string tail){
+        return glimmer::parse_request(packed+tail,8192,202048,ids,tokens,&options);
+    };
+    if(!request(R"(,200092],"max_tokens":3,"image_rows":1,"temperature":0})") ||
+       ids.size()!=4097 || ids.front()!=0 || ids[4095]!=12345 || ids.back()!=-1 || options.temperature!=0)
+        throw std::runtime_error("long request with image");
+    for(std::string bad:{"","-0","-1","1.0","1e0","+1","01","null","[5]","202048","4294967296"})
+        if(request(","+bad+R"(],"max_tokens":3})"))
+            throw std::runtime_error("invalid packed ID accepted");
+    if(request(R"(],"max_tokens":3,"temperature":7})") ||
+       request(R"(],"max_tokens":1,"ids":[]})") ||
+       !request(R"(, 45 ], "max_tokens":1})") || ids.back()!=45 ||
+       !request(R"(],"max_tokens":1,"ids":[42]})") || ids!=std::vector<int>{42})
+        throw std::runtime_error("JSON fallback");
+    // Ties at the top-k boundary must favour smaller IDs. Check the
+    // sorted CDF against a full sort with the same draws.
+    std::vector<float> logits(4096);
+    for(int i=0;i<4096;i++)logits[i]=(i*37%43)*0.1f;
+    for(int k:{1,16,64,256}){
+        glimmer::Options sample,reference;
+        sample.top_k=k;
+        reference.top_k=0;
+        auto limited=logits;
+        std::vector<int> order;
+        for(int i=0;i<int(logits.size());i++)order.push_back(i);
+        std::stable_sort(order.begin(),order.end(),[&](int a,int b){return logits[a]>logits[b];});
+        for(int i=k;i<int(order.size());i++)limited[order[i]]=-1e9f;
+        for(int n=0;n<16;n++)
+            if(sample.sample(logits)!=reference.sample(limited))
+                throw std::runtime_error("top-k order");
     }
 
     glimmer::Control v;
