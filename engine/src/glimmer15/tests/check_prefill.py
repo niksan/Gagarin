@@ -124,6 +124,29 @@ def fixtures(fmt, full):
                            user("Какой код я просил запомнить? Ответь только числом.")), "7391"
 
 
+def ring_edits(document):
+    """Grow, repeat and roll back past a complete 2048-row draft ring."""
+    previous = 0
+    for n in (4095, 4096, 4097, 4201, 4097, 2032, 2081, 2239, 2593, 2500,
+              2575, 2576, 2592, 4111, 4128, 4201, 4610, 4750, 4750):
+        yield document[:n], min(previous, n - 1)
+        previous = n
+
+
+def check_ring(request, document, mode):
+    # These are incomplete table fragments, so compare raw predictions,
+    # including the results after a speculative round writes rejected rows.
+    for temp in (0, 1):
+        for i, (ids, expected_hit) in enumerate(ring_edits(document)):
+            row = request(ids, temp, i != 0, 1 if i % 4 == 1 else 32)
+            assert row["cached_tokens"] == expected_hit, (mode, i, expected_hit, row["cached_tokens"])
+            record = dict(mode=mode, label=f"ring-{i}", n=len(ids), temperature=temp,
+                          cached=expected_hit, logits=row["logits"], input_hash=digest(ids),
+                          output_hash=digest(row["ids"]), setup_s=row["setup_s"], pp_s=row["pp_s"])
+            print(json.dumps(record), flush=True)
+            yield record
+
+
 def run_mode(args, fmt, cases, capacity, mode, audit):
     cmd = [args.runner, args.model_dir, "--serve-stdio", "--capacity", str(capacity),
            "--gpus", "1", "--gguf", args.gguf, "--draft-gguf", args.draft_gguf,
@@ -159,6 +182,10 @@ def run_mode(args, fmt, cases, capacity, mode, audit):
         try:
             ready = json.loads(proc.stdout.readline())
             assert ready["capacity"] == capacity
+            if args.ring_edits:
+                document = next(ids for name, ids, _ in cases if name == "n5749")
+                yield from check_ring(request, document, mode)
+                return
             for temp in (0, 1):
                 for label, ids, expected in cases:
                     n = len(ids)
@@ -195,7 +222,7 @@ def run_mode(args, fmt, cases, capacity, mode, audit):
             if proc.poll() is None:
                 print("QUIT", file=proc.stdin, flush=True)
             proc.wait(timeout=45)
-        assert proc.returncode == 0
+            assert proc.returncode == 0
 
 
 def main():
@@ -204,11 +231,14 @@ def main():
         parser.add_argument("--" + flag, type=Path, required=True)
     parser.add_argument("--capacity", type=int, nargs="+", choices=(131072, 524288), default=[524288])
     group = parser.add_mutually_exclusive_group()
+    group.add_argument("--ring-edits", action="store_true", help="Compare dense GPU ring restoration after edits (128K)")
     group.add_argument("--full", action="store_true", help="Include the length sweep and short chat cases")
     group.add_argument("--crossings", action="store_true", help="Only test padding across 512 and 1024 positions")
     parser.add_argument("--compare", nargs="+", choices=list(MODES)[1:], default=list(MODES)[1:],
                         help="Profiles to compare with unpadded standard prefill")
     args = parser.parse_args()
+    if args.ring_edits:
+        args.capacity = [131072]
     fmt = ChatFormat(args.model_dir)
     cases = list(fixtures(fmt, args.full or args.crossings))
     if args.crossings:
@@ -219,8 +249,9 @@ def main():
             for mode in ["standard", *args.compare]:
                 for record in run_mode(args, fmt, cases, capacity, mode, Path(tmp) / "scores.f32"):
                     key = record["label"], record["temperature"]
-                    # Compare every replay to the *cold*, unpadded reference.
-                    if mode == "standard" and not record["cached"]:
+                    # The ring test follows the same edits with full restores. Other
+                    # tests compare to cold, unpadded standard prefill.
+                    if mode == "standard" and (args.ring_edits or not record["cached"]):
                         baseline[key] = record
                     else:
                         check_parity(baseline[key], record)

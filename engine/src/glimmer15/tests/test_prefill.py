@@ -3,7 +3,7 @@ import io
 import struct
 import unittest
 
-from check_prefill import LENGTHS, check_answer, check_parity, read_scores, prime_length
+from check_prefill import LENGTHS, check_answer, check_parity, read_scores, prime_length, ring_edits
 
 
 class PrefillChecks(unittest.TestCase):
@@ -40,6 +40,17 @@ class PrefillChecks(unittest.TestCase):
         self.assertIsNone(prime_length(5749, True))
         self.assertIsNone(prime_length(154, False))
         self.assertEqual(prime_length(154, True), 77)
+
+    def test_ring_edits(self):
+        rows = list(ring_edits(list(range(5749))))
+        lengths = [len(ids) for ids, _ in rows]
+        self.assertIn(4097, lengths)
+        self.assertIn(2032, lengths)
+        self.assertEqual(rows[0][1], 0)
+        for previous, (ids, cached) in zip(lengths, rows[1:]):
+            self.assertEqual(cached, min(previous, len(ids)-1))
+            self.assertEqual(ids, list(range(len(ids))))
+        self.assertTrue(any(x-y >= 2048 for x, y in zip(lengths, lengths[1:])))
 
     def test_audit_record(self):
         scores = struct.pack("<3f", 0.1, 2, -3)

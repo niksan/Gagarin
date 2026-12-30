@@ -1057,7 +1057,8 @@ struct Rank: t::Linear {
         CU(cudaMemcpyAsync(host,out,sizeof(*out),cudaMemcpyDeviceToHost,stream));
         mark("end");
     }
-    void reset(const vector<int>& ids,int tokens,string precision,string wire_name,int cached=0,int slot=-1){
+    void reset(const vector<int>& ids,int tokens,string precision,string wire_name,
+               int cached=0,int slot=-1,int resident_from=INT_MAX){
         use();
         if(head.l.ggml)mode=bf16;
         else if(precision=="a8")mode=int8;
@@ -1079,7 +1080,7 @@ struct Rank: t::Linear {
         t::State target{cached,0,0,0};
         CU(cudaMemcpy(w.state,&target,sizeof(target),cudaMemcpyHostToDevice));
         if(cached&&slot!=glimmer::PrefixIndex::direct)
-            transfer(std::max(0,cached-d::W),cached,true,slot);
+            transfer(std::max(0,cached-d::W),std::min(cached,resident_from),true,slot);
         if(save)CU(cudaMemset(cache,0,5*sizeof(d::Cache)));
         CU(cudaMemcpy(prompt+cached,ids.data()+cached,(ids.size()-cached)*4,cudaMemcpyHostToDevice));
         CU(cudaDeviceSynchronize());
@@ -1204,6 +1205,7 @@ struct Session {
         cout<<name<<" "<<tag<<" rows="<<written<<std::endl;
     }
     bool fast_prefill=false,adaptive_prefill=false;
+    int dense_live_from=INT_MAX;
     glimmer::PrefixIndex checkpoints;
     vector<int> previous;
     vector<uint16_t> previous_image;
@@ -1297,7 +1299,7 @@ struct Session {
             }
             r.collect_logits=sampling||audit;
             if(compact_limit)r.set_kv_layout(required_end<=compact_limit,cached);
-            r.reset(input,test.tokens,test.precision,test.wire,cached,restore_slot);
+            r.reset(input,test.tokens,test.precision,test.wire,cached,restore_slot,dense_live_from);
             r.image_mem.reset();
             r.image=nullptr;
             if(resident&&options->image_rows){
@@ -1323,6 +1325,8 @@ struct Session {
         auto capture_decode=[&](Rank& r){
             r.cfg.bucket=live;
             r.engine=std::make_unique<t::Engine>(r.cfg,r.w,r);
+            // Prefill already supplies the first token.
+            if(test.tokens==1)return;
             r.clear_trace();
             r.profiling=env("GLIMMER_PROFILE",0)>(r.id?1:0);
             r.capture(r.decode,[&]{r.round(serial);});
@@ -1498,6 +1502,7 @@ struct Session {
             return std::getline(std::cin,reply)&&reply=="next";
         };
         first=select(std::min(16,last)-1,first);
+        int written_end=p+pad;
         vector<int> ids{first};int rounds=0;
         bool proceed=emit(&first,1);
         int draws_ready=0;
@@ -1515,6 +1520,7 @@ struct Session {
                 draws_ready+=sampling::page;
             }
             int need=p+int(ids.size())-1+(serial?1:16);
+            written_end=std::max(written_end,need);
             if(short_kv && need>compact_limit){
                 // Tree verification may touch all 16 candidate rows. Move
                 // the entire initialized prefix before recapturing the graph.
@@ -1553,6 +1559,13 @@ struct Session {
             ids.insert(ids.end(),a.emitted_ids,a.emitted_ids+a.count);
             proceed=emit(a.emitted_ids,a.count);
             ++rounds;if(!(sampling&&serial)&&a.stop_flag)break;
+        }
+        if(fast_prefill&&retain&&!extended){
+            // The common prefix is still in both GPU rings beyond this
+            // point. Count even padded and rejected rows as writes. The
+            // smaller draft ring bounds both, including after a rollback.
+            static_assert(d::W<=t::ring8);
+            dense_live_from=std::max(0,written_end-d::W);
         }
         if(extended&&retain&&drafts&&checkpoints.can_reuse_decode(ranks[0]->head.l.ggml!=0,serial)){
             // The final proposal has committed target rows but its draft taps

@@ -65,6 +65,12 @@ on the same GGUF backend.
 | `--fast-prefill` | Experimental CUDA stdio prompt tail packing. |
 | `--serial-sampling` | Use single-token sampling when temperature is positive. Greedy requests still use the draft. |
 
+In the Python chat server, `--cache-prompt-ids` keeps one tokenized text
+prefix in memory, up to the context limit. It is off by default. A match
+requires the same rendered prefix up to a complete turn boundary. Images
+and requests with `"prefix_cache": false` clear this entry. This saves CPU
+tokenization time independently of the runner's GPU prefix cache.
+
 One RTX 3090 processed 260656 input tokens with IQ3_XXS and no draft in
 11760 MiB of process memory (`--vram-budget 12G`), and with the draft in
 14104 MiB (`--vram-budget 16G`).
@@ -346,6 +352,11 @@ The short command tests an unaligned cache hit. After a 256-row block,
 65 real rows expand to 128. With 129 cached tokens the prompt has 450
 tokens, but the last pass needs 513 positions. The check covers both
 sides of the 512 and 1024 boundaries.
+
+Use `--ring-edits --compare adaptive` in place of the last line to test
+the dense 128K cache. This grows and shortens the same document across
+the 2,048-row draft window. It compares first-token logits and output
+IDs to the standard path that restores the complete local window.
 
 Replace `--crossings --compare padded` with `--full` for standard, padded,
 fast and adaptive prefill. The test reuses identical input IDs within
