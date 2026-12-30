@@ -18,6 +18,15 @@ for name in ['runner','glimmer','third_party']:
             s=s.replace('bool small)', 'bool selectSmall)').replace('==small?', '==selectSmall?')
         if f.name=='gguf.cu':
             # nvcc on Windows parses a pragma after a braceless constexpr-if incorrectly.
+            # In product128<10> (Q2_K) has_steps is false but minimum is true.
+            # nvcc 13.1.115 drops the shared.offset store after the loop unless
+            # the loop has an explicit scope. Keep the store outside that scope.
+            guard = '            if constexpr(has_steps(T))\n                #pragma unroll\n'
+            store = '            if constexpr(minimum)reinterpret_cast<U*>(&shared.offset[o][r][t/2])[t%2]=h.offsets(t%2);'
+            if s.count(guard) != 1 or s.count(store) != 1 or s.index(guard) > s.index(store):
+                raise RuntimeError("Review the Windows Q2_K workaround for this version of gguf.cu")
+            s=s.replace(guard,guard.replace('has_steps(T))','has_steps(T)){'))
+            s=s.replace(store,'            }\n'+store)
             s=s.replace('if constexpr(kind(T)!=floats)\n            #pragma unroll','if constexpr(kind(T)!=floats){\n            #pragma unroll')
             s=s.replace('            }\n    }\n};\ntemplate<int W> using Entry','            }\n        }\n    }\n};\ntemplate<int W> using Entry')
             s=s.replace('            }\n    }\n}\n// Four warps split K','            }\n        }\n    }\n}\n// Four warps split K')

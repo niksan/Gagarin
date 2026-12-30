@@ -74,17 +74,33 @@ with (work/'dryrun/service.log').open('wb') as log:
   tools=[dict(type='function',function=dict(name='get_info_'+str(i),
       description='Fetch information about one record in the local catalog by its ID. Only use this function when the user explicitly requests a catalog search. Do not call for greetings or arithmetic.',
       parameters=dict(type='object',properties=dict(query=dict(type='string',description='Record ID')),required=['query']))) for i in range(63)]
-  results.update(prefill_mode='standard-256-unpadded',quality_checks=[])
-  for question,expected in [('Привет! Сколько будет 17 + 25? Ответь только числом.', '42'),
-                            ('Сколько будет 36 минус 9? Ответь только числом.', '27')]:
-   check=api('/v1/chat/completions',dict(model=info['data'][0]['id'],messages=[dict(role='user',content=question)],
-      temperature=0,max_tokens=1536,reasoning_effort='medium',tools=tools,seed=19))
+  adaptive='--adaptive-prefill' in ns.command(args,None)
+  results.update(prefill_mode='adaptive' if adaptive else 'standard-256-unpadded',quality_checks=[])
+  # Match the table277 fixture from engine/src/glimmer15/tests/check_prefill.py
+  # through the Desktop server with its own chat template and tokenizer.
+  rng=random.Random(19)
+  table=('You are a helpful multilingual assistant. The following table is for reference only.\n'
+         +'\n'.join(' '.join(str(rng.randint(10,99)) for _ in range(10)) for _ in range(277))
+         +'\nAnswer the user directly, in their language. No need to mention the table.')
+  plus='Привет! Сколько будет 17 + 25? Ответь только числом.'
+  for case,question,expected in [('table277',plus,'42'),('tools-plus',plus,'42'),
+                                 ('tools-minus','Сколько будет 36 минус 9? Ответь только числом.','27')]:
+   messages=[dict(role='user',content=question)]
+   params=dict(model=info['data'][0]['id'],messages=messages,temperature=0,max_tokens=1536,
+               reasoning_effort='medium',seed=19)
+   if case=='table277':
+    messages.insert(0,dict(role='system',content=table))
+   else:
+    params['tools']=tools
+   check=api('/v1/chat/completions',params)
    ch=check['choices'][0]
    answer=(ch['message'].get('content') or '').strip()
    ok=ch['finish_reason']=='stop' and answer.strip('. ') == expected and not ch['message'].get('tool_calls')
-   results['quality_checks'].append(dict(question=question,expected=expected,answer=answer[:100],passed=ok,
-         input_tokens=check['timings']['prompt_n']+check['timings']['cache_n']))
-   print('long prompt check',expected,ok,flush=True)
+   cached=check['timings']['cache_n']
+   ok=ok and (case!='table277' or cached==0)
+   results['quality_checks'].append(dict(case=case,question=question,expected=expected,answer=answer[:100],
+         passed=ok,finish_reason=ch['finish_reason'],cache_n=cached,input_tokens=check['timings']['prompt_n']+cached))
+   print('long prompt check',case,expected,ok,flush=True)
   (work/'benchmark.json').write_text(json.dumps(results,indent=2))
   print('Results:',work/'benchmark.json')
   if not all(row['passed'] for row in results['quality_checks']):

@@ -25,17 +25,22 @@ class Selection(unittest.TestCase):
             self.assertEqual(cmd[0], str(adapter.RUNNER))
             for key, value in [("--capacity", size), ("--kv-type", "int8"), ("--draft-pair-scale", "0.5")]:
                 self.assertEqual(cmd[cmd.index(key) + 1], value)
-            self.assertNotIn("--adaptive-prefill", cmd)
+            self.assertIn("--adaptive-prefill", cmd)
             self.assertNotIn("--fast-prefill", cmd)
             self.assertIn("--fast-tree-attention", cmd)
 
-    def test_unpadded_prefill(self):
+    def test_prefill_launch(self):
         def fake_popen(label, cmd, **kwargs):
-            self.assertEqual(kwargs["env"]["GLIMMER_PP_PAD"], "0")
+            self.assertEqual("--adaptive-prefill" in cmd, adaptive)
+            self.assertEqual(kwargs["env"]["GLIMMER_PP_PAD"], str(int(adaptive)))
+            self.assertNotIn("GLIMMER_PP_LIMIT", kwargs["env"])
             self.assertEqual(kwargs["env"]["GLIMMER_PREFILL"], "256")
             return SimpleNamespace(stdin=io.StringIO(), stdout=io.StringIO())
-        adapter.start(fake_popen, "strata-glimmer.exe", self.args,
-                      env={"STRATA_NIKSAN_SM86": "1", "GLIMMER_PP_PAD": "1"})
+        for adaptive in (False, True):
+            env = {"GLIMMER_PP_LIMIT": "128", "GLIMMER_PP_PAD": str(int(not adaptive))}
+            if not adaptive:
+                env["STRATA_NIKSAN_ADAPTIVE"] = "0"
+            adapter.start(fake_popen, "strata-glimmer.exe", self.args, env=env)
 
     def test_stock_fallback(self):
         env = {"STRATA_NIKSAN_SM86": "1"}
@@ -63,14 +68,16 @@ class WireFormat(unittest.TestCase):
         with self.assertRaises(ValueError):
             adapter.request("GEN 1 penalty=1 1", 4096)
 
-    def session(self, valid=True):
+    def session(self, valid=True, adaptive=True, mismatch=False):
         records = [dict(ready=True, capacity=4096), dict(delta=[3, 200001]),
-                   dict(ids=[3, 200001], fast_tree_attention=valid, adaptive_prefill=False,
+                   dict(ids=[3, 200001], fast_tree_attention=valid, adaptive_prefill=adaptive != mismatch,
                         draft_pair_scale=0.5, n=3, pp_s=0.1, seconds=0.012, cached_tokens=0, rounds=1)]
         proc = SimpleNamespace(stdin=io.StringIO(), stdout=io.StringIO("".join(json.dumps(r)+"\n" for r in records)))
-        bridge = adapter.Protocol(proc)
+        bridge = adapter.Protocol(proc, adaptive)
         replies = bridge.responses()
-        self.assertIn("niksan-sm86", next(replies))
+        info = next(replies)
+        self.assertIn("niksan-sm86", info)
+        self.assertIn(f"adaptive_prefill={int(adaptive)}", info)
         self.assertEqual(next(replies), "READY 4096 stop\n")
         bridge.write("GEN 4 1,2,3\n")
         self.assertEqual(json.loads(proc.stdin.getvalue())["max_tokens"], 4)
@@ -92,6 +99,13 @@ class WireFormat(unittest.TestCase):
     def test_optimization_check(self):
         _, replies = self.session(valid=False)
         self.assertIn("ERR unexpected Muse optimization profile", next(replies))
+
+    def test_prefill_feedback(self):
+        _, replies = self.session(adaptive=False)
+        self.assertTrue(next(replies).startswith("DONE "))
+        for adaptive in (False, True):
+            _, replies = self.session(adaptive=adaptive, mismatch=True)
+            self.assertIn("ERR unexpected Muse optimization profile", next(replies))
 
 
 if __name__ == "__main__":

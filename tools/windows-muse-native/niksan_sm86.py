@@ -45,9 +45,12 @@ def command(args, env):
         return None
     if not str(target).isascii() or not str(draft).isascii() or not supported_gpu(env):
         return None
-    return [str(RUNNER), ".", "--serve-stdio", "--gpus", "1", "--capacity", ctx[0],
+    cmd = [str(RUNNER), ".", "--serve-stdio", "--gpus", "1", "--capacity", ctx[0],
             "--gguf", str(target), "--draft-gguf", str(draft), "--kv-type", "int8",
             "--draft-pair-scale", "0.5", "--fast-tree-attention"]
+    if env.get("STRATA_NIKSAN_ADAPTIVE") != "0":
+        cmd.append("--adaptive-prefill")
+    return cmd
 
 
 def request(line, capacity):
@@ -74,7 +77,8 @@ def request(line, capacity):
 
 class Protocol:
     """Keep the original Popen and its job, timeouts and shutdown semantics."""
-    def __init__(self, process):
+    def __init__(self, process, adaptive):
+        self.adaptive = adaptive
         self.input, self.output = process.stdin, process.stdout
         self.cancel = threading.Event()
         self.lock = threading.Lock()
@@ -118,7 +122,7 @@ class Protocol:
                 row=json.loads(raw)
                 if row.get("ready"):
                     self.capacity=int(row["capacity"])
-                    yield "INFO arch=muse-glimmer engine=niksan-sm86 kv=int8 batch_slots=1 fast_tree_attention=1 adaptive_prefill=0 draft_pair_scale=0.5\n"
+                    yield f"INFO arch=muse-glimmer engine=niksan-sm86 kv=int8 batch_slots=1 fast_tree_attention=1 adaptive_prefill={int(self.adaptive)} draft_pair_scale=0.5\n"
                     yield f"READY {self.capacity} stop\n"
                 elif "delta" in row:
                     for token in row["delta"]:
@@ -129,7 +133,7 @@ class Protocol:
                 else:
                     ids=row["ids"]
                     end="cancel" if self.cancel.is_set() else "stop" if ids and ids[-1] in (200001,200008) else "length"
-                    if not (row.get("fast_tree_attention") and not row.get("adaptive_prefill")
+                    if not (row.get("fast_tree_attention") and bool(row.get("adaptive_prefill")) == self.adaptive
                             and row.get("draft_pair_scale")==0.5):
                         yield "ERR unexpected Muse optimization profile\n"
                         continue
@@ -146,16 +150,19 @@ def start(popen, exe, args, **kwargs):
     if not cmd:
         return popen("the Strata engine",[exe,"--serve",*args],**kwargs)
     env=dict(kwargs.get("env") or os.environ)
-    # Avoid wide, padded prompt tails. They produced unrelated continuations
-    # on the Windows sm86 runner even with a 256-row prefill limit.
-    env.update(GLIMMER_CHUNK="1024", GLIMMER_PREFILL="256", GLIMMER_PP_PAD="0")
+    adaptive = "--adaptive-prefill" in cmd
+    # Match the profiles in check_prefill.py. The adaptive runner raises the
+    # batch size to 512 and schedules smaller blocks around cache boundaries.
+    env.update(GLIMMER_CHUNK="1024", GLIMMER_PREFILL="256", GLIMMER_PP_PAD=str(int(adaptive)))
+    env.pop("GLIMMER_PP_LIMIT", None)
     kwargs["env"]=env
     log=kwargs.get('stderr')
     if hasattr(log,"write"):
-        log.write("[niksan] Muse sm86: INT8 KV, DFlash-2, pair scale 0.5, fast tree attention, standard prefill\n")
+        mode = "adaptive" if adaptive else "standard"
+        log.write(f"[niksan] Muse sm86: INT8 KV, DFlash-2, pair scale 0.5, fast tree attention, {mode} prefill\n")
         log.flush()
     process=popen("niksan Muse sm86",cmd,**kwargs)
-    protocol=Protocol(process)
+    protocol=Protocol(process, adaptive)
     protocol.lines=protocol.responses()
     process.stdin=protocol
     process.stdout=protocol
