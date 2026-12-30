@@ -58,6 +58,21 @@ file that holds `per_layer_token_embd.weight`), not shard 1.
 
 The expert profile is a uniform 40 x 256 ranking (the pack's table; `tools/make_profile.py --no-base --n-layer 40 --n-expert 256`).
 
+### Optional ranking for managed CUDA launches in this fork
+
+For a Qwen4 GGUF prepared by Strata, set `STRATA_QWEN4_STRP_PROFILE=1`
+in the server environment to try the [calibrated ranking from Strata](https://github.com/Niko1221/Strata/commit/67f7ff817).
+The launcher verifies both the installed stock profile and the bundled
+ranking by SHA-256. It uses the latter only for this process. A custom
+or learned ranking takes precedence. Remove the variable to use the
+installed profile again. The direct engine command above is unchanged.
+
+With `--prompt-cache`, passing `--prompt-cache-root N` explicitly with
+a positive N also lets the Qwen4 CUDA engine keep a checkpoint after
+a repeated system prompt that follows the template header. The new
+checkpoint must cover at least N additional tokens. The default launch
+keeps the existing first-turn policy.
+
 ## 4. Measured
 
 3x V100-PCIE-16GB, layer split 12/14/14 (0-11, 12-25, 26-39), `--kv fp16`, `--prefill 4096`, Q4_K_M.
