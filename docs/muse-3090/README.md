@@ -24,7 +24,7 @@ Peak device memory including the desktop was 21,156 MiB. The runner process alon
 
 A separate 73,728-token replay checked exact continuation, question replacement and an edited code inside the document. All three returned the same output token IDs as their cold controls. After the record edit, the engine restored 32,768 tokens and returned the updated code.
 
-To reproduce, follow the [IQ3_S setup](../../README.md) with the `1m` preset. With a fresh server, run these checks in a second terminal.
+To reproduce, follow the [IQ3_S setup](guide.md#iq3_s) with the `1m` preset. With a fresh server, run these checks in a second terminal.
 
 ```bash
 ./muse.sh check 1m --reasoning-effort high --input-tokens 4096 --temperature 0
