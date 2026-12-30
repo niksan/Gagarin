@@ -1298,6 +1298,9 @@ struct Session {
             ? glimmer::PrefixIndex::tail_width(p,last,batch,ranks[0]->allocation,extended&&retain)
             : 0;
         if(wide_tail)pad=wide_tail-last;
+        // The last shadow pass shares the decode bucket. After an unaligned
+        // cache hit even standard 128-row padding can cross its boundary.
+        const int required_end=p+std::max(16,pad);
         int tail=last==batch||pad||wide_tail?0:(last-1)/16;
         last-=16*tail;
         int early=(!resident&&!serial&&!getenv("GLIMMER_AUDIT")&&!env("GLIMMER_NO_DRAFT_SKIP",0))?std::max(0,(p-d::W)/batch):0;
@@ -1318,7 +1321,7 @@ struct Session {
                                  r.tree?r.tree->depth:nullptr};
             }
             r.collect_logits=sampling||audit;
-            if(compact_limit)r.set_kv_layout(p+std::max(16,pad)<=compact_limit,cached);
+            if(compact_limit)r.set_kv_layout(required_end<=compact_limit,cached);
             r.reset(input,test.tokens,test.precision,test.wire,cached,restore_slot);
             r.image_mem.reset();
             r.image=nullptr;
@@ -1331,7 +1334,7 @@ struct Session {
         // Compile only the partitions reachable in the current interval.
         // Shrinking the grid does not change split boundaries or cache indices.
         const int max_limit=ranks[0]->cfg.bucket;
-        bool short_kv=compact_limit && p+std::max(16,pad)<=compact_limit;
+        bool short_kv=compact_limit && required_end<=compact_limit;
         int limit=short_kv?std::min(max_limit,compact_limit):max_limit;
         auto bucket=[&](int need){
             if(!graph||directed||!env("GLIMMER_BUCKETS",1))return limit;
@@ -1341,7 +1344,7 @@ struct Session {
             while(reach<need && reach<limit) reach=std::min(limit,reach*2);
             return std::min(limit,need<=512?512:need<=1024?1024:need<=2048?2048:reach);
         };
-        int live=bucket(p+(wide_tail?std::max(16,pad):16));
+        int live=bucket(required_end);
         auto capture_decode=[&](Rank& r){
             r.cfg.bucket=live;
             r.engine=std::make_unique<t::Engine>(r.cfg,r.w,r);

@@ -327,6 +327,44 @@ The sampling check compares token IDs against serial decoding. The reuse
 check defaults to greedy decoding. Add `--temperature 1` to `check_reuse.py`
 for sampling or `--length 73728 --edit` for a checkpoint and edit test.
 
+### Check prefill against an unpadded reference
+
+Run from `engine/src/glimmer15` with the server stopped. The CPU checks need
+the Python chat dependencies. The GPU check loads one profile at a time.
+
+```bash
+.venv/bin/python tests/test_prefill.py
+.venv/bin/python tests/check_prefill.py \
+  --runner build/glimmer_runner --model-dir "$MODEL_DIR" \
+  --gguf "$GGUF/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf" \
+  --draft-gguf "$GGUF/dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf" \
+  --capacity 131072 524288 --crossings --compare padded
+```
+
+The short command tests an unaligned cache hit. After a 256-row block,
+65 real rows expand to 128. With 129 cached tokens the prompt has 450
+tokens, but the last pass needs 513 positions. The check covers both
+sides of the 512 and 1024 boundaries.
+
+Replace `--crossings --compare padded` with `--full` for standard, padded,
+fast and adaptive prefill. The test reuses identical input IDs within
+each capacity. It compares all 202,048 first-token logits in greedy mode
+and all output IDs at temperatures 0 and 1 against cold standard prefill.
+The runner writes greedy logits via `GLIMMER_STDIO_LOGITS`. Each JSON line
+includes the hashes, actual cache hit and an excerpt of the visible reply.
+The two capacities use different attention split sizes and have separate
+references. Below the native chat template's minimum length the test uses
+compact token fixtures. A one-token probe only checks the first prediction.
+
+On Ubuntu 26.04 with one RTX 3090, CUDA 13.4 and IQ3_S, the four profiles
+on `07f28a486` agreed on 66 input sequences at each capacity, including the
+277-row table. The separate boundary probe reproduced a failure with
+standard padding at 450 tokens after reusing 129. The host selected a
+512-position bucket, the last pass needed 513 and the runner exited with
+`commit state mismatch`. Reserving space for the actual padding fixed that
+case and the corresponding 1024-position boundary. The Windows chat
+ordering change belongs to the desktop client and is outside this test.
+
 ### Prefix reuse up to 262144 slots
 
 Supply the full history for each request. The runner compares token IDs

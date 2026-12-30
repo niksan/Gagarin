@@ -176,15 +176,10 @@ class TestLoopbackTransport(unittest.TestCase):
         listener = self._bind_loopback()
         try:
             port = int(listener.address.rsplit(":", 1)[1])
-            # Connecting to a non-loopback local address on that port must fail: nothing is bound
-            # there. 203.0.113.0/24 is TEST-NET-3 and is never a local address.
-            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            s.settimeout(0.5)
-            try:
-                with self.assertRaises(OSError):
-                    s.connect(("203.0.113.1", port))
-            finally:
-                s.close()
+            # Check the kernel's bind address directly. A proxy can accept a
+            # connection to a documentation IP regardless of this listener.
+            self.assertGreater(port, 0)
+            self.assertEqual(listener._sock.getsockname(), ("127.0.0.1", port))
         finally:
             listener.close()
 

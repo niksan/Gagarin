@@ -4,6 +4,7 @@ Connect that says what is vendor history and what is this server's live result, 
 from __future__ import annotations
 
 import asyncio
+import os
 import re
 import unittest
 from unittest import mock
@@ -266,6 +267,9 @@ class LightTheme(unittest.TestCase):
                 await pilot.pause(0.4)
                 return await coro(app, pilot)
         with Home():
+            # Home restores the environment after the colour-specific checks.
+            os.environ.pop("NO_COLOR", None)
+            os.environ["TERM"] = "xterm-256color"
             return asyncio.run(go())
 
     def test_connect_uses_the_light_colours_only(self):

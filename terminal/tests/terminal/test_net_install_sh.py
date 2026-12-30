@@ -99,10 +99,18 @@ class DocumentedLines(unittest.TestCase):
         self.assertEqual(left, [])
 
     def test_the_readme_lines(self):
-        text = (ROOT.parent / "README.md").read_text(encoding="utf-8")
-        self.assertIn("curl -fsSL --connect-timeout 15 --max-time 120 https://github.com/Niko1221/Strata/releases/latest/download/install.sh "
-                      "-o install.sh && sh install.sh", text)
-        self.assertIn("irm -TimeoutSec 120 https://github.com/Niko1221/Strata/releases/latest/download/install.ps1 | iex", text)
+        # The fork builds Muse from source. The upstream installers are
+        # documented in the desktop and Terminal guides and their translations.
+        for name in ("README.md", "README.ru.md"):
+            text = (ROOT.parent / name).read_text(encoding="utf-8")
+            self.assertIn("git clone https://github.com/niksan/Strata.git Strata-Muse\n"
+                          "cd Strata-Muse\n./muse.sh setup\n./muse.sh download\n./muse.sh serve 64k", text, name)
+        docs = ROOT.parent / "docs"
+        for path in (docs / "INSTALL.md", docs / "TERMINAL_LAUNCH.md", *docs.glob("lang/README.*.md")):
+            text = path.read_text(encoding="utf-8")
+            self.assertIn("curl -fsSL --connect-timeout 15 --max-time 120 https://github.com/Niko1221/Strata/releases/latest/download/install.sh "
+                          "-o install.sh && sh install.sh", text, path)
+            self.assertIn("irm -TimeoutSec 120 https://github.com/Niko1221/Strata/releases/latest/download/install.ps1 | iex", text, path)
 
 
 class InstallPs1Text(unittest.TestCase):

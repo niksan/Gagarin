@@ -586,18 +586,27 @@ class Credits(unittest.TestCase):
             self.assertNotIn(other, paragraph, other)
 
     def test_the_docs_list_the_five_builds_and_the_gsq_credit(self):
-        readme = (ROOT.parent / "README.md").read_text(encoding="utf-8")
-        i = readme.index("<b>Inkling 2 Mini</b>")
-        section = readme[i:readme.index("</details>", i)]
-        self.assertIn("SQ-20 (19.37 GB)", section)
-        self.assertIn("IQ3\\_S (11.43 GB)", section)
-        self.assertIn("UD-Q4\\_K\\_XL (17.63 GB)", section)
-        for gone in LEGACY:
-            self.assertNotIn(gone.replace("_", "\\_"), section, gone)
-        self.assertLess(section.index("**Strata**"), section.index("**GSQ-RCO**"))
-        self.assertLess(section.index("**GSQ-RCO**"), section.index("**Unsloth**"))
-        models = (ROOT.parent / "docs" / "MODELS.md").read_text(encoding="utf-8")
-        self.assertIn("GSQ + RCO by IST Austria DASLab, Apache-2.0", models)
+        docs = ROOT.parent / "docs"
+        models = (docs / "MODELS.md").read_text(encoding="utf-8")
+        start = models.index("## Inkling-2-Mini\n")
+        inkling = models[start:models.index("The drafter: DFlash 2", start)]
+        self.assertIn("GSQ + RCO by IST Austria DASLab, Apache-2.0", inkling)
+        for build in ("SQ-20", "SQ-15", "SQ-10", "GSQ-RCO-IQ3\\_S", "UD-Q4\\_K\\_XL"):
+            self.assertIn(f"| **{build}** |", inkling)
+
+        # The localized app READMEs give the precise download sizes.
+        for path in docs.glob("lang/README.*.md"):
+            with self.subTest(readme=path.name):
+                readme = path.read_text(encoding="utf-8")
+                i = readme.index("<b>Inkling 2 Mini</b>")
+                section = readme[i:readme.index("</details>", i)]
+                self.assertIn("SQ-20 (19.37 GB), SQ-15 (14.35 GB), SQ-10 (10.47 GB)", section)
+                self.assertIn("IQ3\\_S (11.43 GB)", section)
+                self.assertIn("UD-Q4\\_K\\_XL (17.63 GB)", section)
+                for gone in LEGACY:
+                    self.assertNotIn(gone.replace("_", "\\_"), section, gone)
+                self.assertLess(section.index("**Strata**"), section.index("**GSQ-RCO**"))
+                self.assertLess(section.index("**GSQ-RCO**"), section.index("**Unsloth**"))
 
 
 if __name__ == "__main__":

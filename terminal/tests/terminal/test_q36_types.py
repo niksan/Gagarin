@@ -89,6 +89,13 @@ class MirrorEqualsTheEngine(unittest.TestCase):
 
 
 class CatalogSets(unittest.TestCase):
+    def test_iq2_down_projections_are_accepted(self):
+        types = table(FIXTURES[0])
+        down = next(n for n in types if n.endswith("ffn_down_exps.weight"))
+        for quant in (16, 17, 22):
+            with self.subTest(quant=quant):
+                self.assertEqual(q36_types.problems({**types, down: quant}), [])
+
     def test_every_published_set_is_accepted(self):
         self.assertEqual([f.name.split(".types")[0] for f in FIXTURES], sorted(q36_types.FILE.format(q=q)[:-5] for q in q36_types.SIZES))
         for f in FIXTURES:
