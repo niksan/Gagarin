@@ -150,6 +150,59 @@ class FormatTest(unittest.TestCase):
         policy = Policy(dict(chat_template_kwargs={"enable_thinking": False}))
         self.assertEqual(policy.prefix, " to=user<|message|>")
 
+    def test_nullable_tool_strings_preserve_identifiers(self):
+        from glimmer_protocol import parse_call
+        def value(schema, text):
+            body = ('<atem:function_calls><atem:invoke name="check"><atem:parameter name="x">'
+                    + text + '</atem:parameter></atem:invoke></atem:function_calls>')
+            call = parse_call("check", body, {"check": {"x": schema}})
+            return json.loads(call["function"]["arguments"])["x"]
+
+        for schema in ({"type": ["null", "string"]},
+                       {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                       {"oneOf": [{"type": "null"}, {"anyOf": [{"type": "string"}]}]}):
+            with self.subTest(schema=schema):
+                for raw in ("1001", "true", " 0123 ", "[1,2]", '{"x":42}'):
+                    self.assertEqual(value(schema, raw), raw)
+                self.assertIsNone(value(schema, "null"))
+        self.assertEqual(value({"type": "string"}, "null"), "null")
+        self.assertEqual(value({"type": ["null", "number"]}, "17"), 17)
+        self.assertIsNone(value({"type": ["integer", "null"]}, "null"))
+        with self.assertRaises(ValueError):
+            value({"type": ["integer", "null"]}, "invalid")
+        with self.assertRaises(ValueError):
+            value({"type": "number"}, "1e999")
+
+    def test_cuda_prefill_cap_is_opt_in(self):
+        from types import SimpleNamespace
+        from glimmer_serve import Runner
+        args = SimpleNamespace(runner=Path("runner"), model_dir=Path("."), gpus=1, capacity=4096,
+                               adaptive_prefill=True)
+        self.assertNotIn("--ubatch", Runner.cuda_command(args))
+        args.ubatch = 128
+        cmd = Runner.cuda_command(args)
+        self.assertEqual(cmd[cmd.index("--ubatch") + 1], "128")
+        self.assertIn("--adaptive-prefill", cmd)
+
+    def test_disconnected_stream_sends_stop_and_drains_one_response(self):
+        from io import StringIO
+        from types import SimpleNamespace
+        from glimmer_serve import Runner
+        runner = Runner.__new__(Runner)
+        runner.format = self.fmt
+        runner.proc = SimpleNamespace(stdin=StringIO(), poll=lambda: None)
+        runner.args = SimpleNamespace(max_tokens=1024, capacity=4096, reasoning_effort="high")
+        rows = iter([{"delta": [1]}, {"ids": [1]}, {"ready": True}])
+        runner.read = lambda: next(rows)
+        def gone(_):
+            raise BrokenPipeError()
+        with self.assertRaises(BrokenPipeError):
+            runner.complete(dict(stream=True, messages=[dict(role="user", content="привет")]), gone)
+        sent = runner.proc.stdin.getvalue().splitlines()
+        self.assertTrue(json.loads(sent[0])["feedback"])
+        self.assertEqual(sent[1:], ["stop"])
+        self.assertEqual(runner.read(), {"ready": True})
+
     def test_every_boundary(self):
         raw = (' to=self<|message|>one<|eom|><|start|>assistant to=self<|message|>two'
                '<|eom|><|start|>assistant to=commentary<|message|>checking<|eom|>'

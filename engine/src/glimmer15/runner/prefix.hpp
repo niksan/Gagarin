@@ -64,6 +64,24 @@ struct PrefixIndex {
 // of the 16-row tail. Keep the final prompt checkpoint at the same offset.
 struct PrefillPlan {
     int width,chunks,halves,last;
+    static bool valid_width(int n){
+        return n==16 || n==64 || n==128 || n==256 || n==512;
+    }
+    // Tundra SM86 --ubatch (0d8242025). Only these launch sizes are
+    // implemented. In particular a 32-token context needs 16-row passes.
+    static int parse_width(const char* value){
+        int n=0;
+        if(!value)return 0;
+        for(int i=0;value[i];i++){
+            if(i>=4 || value[i]<'0' || value[i]>'9')return 0;
+            n=10*n+(value[i]-'0');
+        }
+        return valid_width(n)?n:0;
+    }
+    static int fit_width(int n,int capacity){
+        for(int size:{512,256,128,64,16})if(size<=n && size<=capacity)return size;
+        return 0;
+    }
     static PrefillPlan make(int length,int batch,bool adaptive,int cached,bool checkpoints){
         if(adaptive && batch==512 && checkpoints && cached%512)batch=256;
         int chunks=(length-1)/batch;

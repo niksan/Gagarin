@@ -61,6 +61,7 @@ on the same GGUF backend.
 | `--draft-tree` | Experimental CUDA stdio tree verification with DFlash-2. |
 | `--fast-tree-attention` | Experimental CUDA tree attention with a separate path for shared history. Includes `--draft-tree`. |
 | `--adaptive-prefill` | Experimental CUDA scheduling of 512- and 256-row passes. Includes `--fast-prefill`. |
+| `--ubatch N` | Limit CUDA prefill to 16, 64, 128, 256 or 512 rows. Overrides `GLIMMER_PREFILL`, including in adaptive mode. Smaller values can save memory at the cost of prompt speed. |
 | `--fast-prefill` | Experimental CUDA stdio prompt tail packing. |
 | `--serial-sampling` | Use single-token sampling when temperature is positive. Greedy requests still use the draft. |
 

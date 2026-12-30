@@ -156,6 +156,40 @@ INVOKE = re.compile(r'<atem:invoke\s+name="([^"]+)">\s*(.*?)</atem:invoke>', re.
 PARAM = re.compile(r'<atem:parameter\s+name="([^"]+)">(.*?)</atem:parameter>', re.S)
 
 
+def _parameter_types(schema, depth=0):
+    """Resolve the simple and nullable types that affect ATEM text decoding."""
+    if not isinstance(schema, dict) or depth > 8:
+        return set()
+    kind = schema.get("type")
+    if isinstance(kind, str):
+        return {kind}
+    if isinstance(kind, list) and all(isinstance(t, str) for t in kind):
+        return set(kind)
+    branches = schema.get("anyOf") or schema.get("oneOf")
+    types = set()
+    if isinstance(branches, list):
+        for branch in branches:
+            nested = _parameter_types(branch, depth + 1)
+            if not nested:  # Mixed with an open schema or an unresolved reference.
+                return set()
+            types.update(nested)
+    return types
+
+
+def _parameter_value(value, schema):
+    types = _parameter_types(schema)
+    if "null" in types and value.strip() == "null":
+        return None
+    if types - {"null"} == {"string"}:
+        return value
+    try:
+        return json.loads(value)
+    except ValueError:
+        if types and types <= {"number", "integer", "boolean", "object", "array", "null"}:
+            fail("invalid JSON tool parameter")
+        return value
+
+
 def parse_call(recipient, body, schemas):
     # Values are unescaped text, not XML. Preserve whitespace and strings
     # that look like numbers, including postal codes and account IDs.
@@ -172,15 +206,7 @@ def parse_call(recipient, body, schemas):
         key, value = html.unescape(match[1]), match[2]
         if key in args:
             fail("duplicate tool parameter")
-        schema = schemas[recipient].get(key)
-        kind = schema.get("type") if isinstance(schema, dict) else None
-        if kind != "string":
-            try:
-                value = json.loads(value)
-            except ValueError:
-                if kind in ("number", "integer", "boolean", "object", "array", "null"):
-                    fail("invalid JSON tool parameter")
-        args[key] = value
+        args[key] = _parameter_value(value, schemas[recipient].get(key))
         rest = rest[match.end():].lstrip()
     return dict(id="call_" + uuid.uuid4().hex, type="function",
                 function=dict(name=recipient, arguments=json.dumps(args, ensure_ascii=False, allow_nan=False)))

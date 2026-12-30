@@ -90,7 +90,20 @@ void Weights::load_gguf(const filesystem::path& path,bool draft){
                "matrix type: "+name);
         int block,bytes;
         expect(strata::block_geometry(t.type,block,bytes)&&k%256==0,"block: "+name);
-        if(embed && t.type!=30){
+        if(embed && t.type==12){
+            // Keep the original Q4_K rows for CUDA lookup. The scale and
+            // minimum are the only floating-point fields of each block.
+            // Finite FP16 factors cannot overflow a Q4_K decode in FP32.
+            expect(block==256&&bytes==144,"Q4_K token embedding layout");
+            const auto* src=file->tensor_data(t);
+            int bad=0;
+            #pragma omp parallel for reduction(|:bad) schedule(static)
+            for(int i=0;i<n*(k/256);i++){
+                const auto* p=src+size_t(i)*144;
+                bad|=(p[1]&0x7c)==0x7c || (p[3]&0x7c)==0x7c;
+            }
+            expect(!bad,"invalid quantized token embeddings");
+        }else if(embed && t.type!=30){
             // Preserve the model's own token table. Only this table enters
             // the existing BF16 lookup path. All projections stay quantized.
             const auto type=static_cast<strata::quant::Type>(t.type);

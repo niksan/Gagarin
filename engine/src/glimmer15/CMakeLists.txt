@@ -123,6 +123,12 @@ if(GLIMMER_CUDA)
               glimmer/kernels/gguf_tile.cuh glimmer/kernels/float_norm.cuh ${attn_headers} glimmer/weights/gguf_tile.hpp
               glimmer/kernels/linear.cuh glimmer/weights/layout.hpp ../../include/strata/quant/strata-quant-common.h)
     list(APPEND inference_objects gguf.o)
+    add_custom_command(OUTPUT test_embedding
+      COMMAND ${NVCC} ${flags} ${gguf_flags} -O3 -L${bin}/../lib
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_embedding.cu $<TARGET_FILE:glimmer_weights> -lgomp -lcrypto -o test_embedding
+      DEPENDS tests/test_embedding.cu glimmer/kernels/embedding.cuh glimmer/kernels/linear.cuh
+              glimmer/runtime/graph.cuh glimmer/weights/layout.hpp glimmer_weights)
+    add_custom_target(embedding_parity DEPENDS test_embedding)
     add_custom_command(OUTPUT test_attention
       COMMAND ${NVCC} ${flags} -O3 -Xcompiler=-fopenmp -L${bin}/../lib ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_attention.cu attn_int8.o -lgomp -o test_attention
       DEPENDS tests/test_attention.cu attn_int8.o)
@@ -152,7 +158,7 @@ if(GLIMMER_CUDA)
   add_custom_command(OUTPUT glimmer_runner
     COMMAND ${NVCC} ${flags} ${gguf_flags} -O3 -Xcompiler=-fopenmp -L${bin}/../lib ${CMAKE_CURRENT_SOURCE_DIR}/runner/glimmer_runner.cu
       linear.o ${c_objects} ${inference_objects} $<TARGET_FILE:glimmer_weights> $<TARGET_FILE:glimmer_host> -lgomp -lcrypto ${lt_link} -o glimmer_runner
-    DEPENDS glimmer_host runner/control.hpp runner/request.hpp runner/prefix.hpp runner/sampling.cuh runner/tree.cuh runner/glimmer_runner.cu runner/prefill_bench.cuh glimmer/weights/gguf_tile.hpp ${pp_headers} glimmer/kernels/linear.cuh glimmer/weights/weights.hpp
+    DEPENDS glimmer_host runner/control.hpp runner/request.hpp runner/prefix.hpp runner/sampling.cuh runner/tree.cuh runner/glimmer_runner.cu runner/prefill_bench.cuh glimmer/weights/gguf_tile.hpp ${pp_headers} glimmer/kernels/linear.cuh glimmer/kernels/embedding.cuh glimmer/weights/weights.hpp
       ${de_headers} glimmer/target/target_engine.hpp linear.o ${c_objects} ${inference_objects} glimmer_weights)
   add_custom_target(runner ALL DEPENDS glimmer_runner tp_probe)
   add_dependencies(runner block_b block_c block_de)

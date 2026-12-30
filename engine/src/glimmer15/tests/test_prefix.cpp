@@ -1,9 +1,18 @@
 #include "runner/prefix.hpp"
 #include <iostream>
 #include <stdexcept>
+#include <string>
 
 int main() try {
     using glimmer::PrefixIndex;
+    using glimmer::PrefillPlan;
+    for(auto text:{"16","64","128","256","512"})
+        if(PrefillPlan::parse_width(text)!=std::stoi(text))throw std::runtime_error("valid --ubatch");
+    for(auto text:{"","-16","32","0"," 64","64x","128.0","+512","1024","4294967312"})
+        if(PrefillPlan::parse_width(text))throw std::runtime_error("invalid --ubatch");
+    if(PrefillPlan::fit_width(512,32)!=16 || PrefillPlan::fit_width(512,64)!=64 ||
+       PrefillPlan::fit_width(256,200)!=128 || PrefillPlan::fit_width(64,524288)!=64)
+        throw std::runtime_error("incorrect prefill capacity limit");
     PrefixIndex index;
     auto expect = [&](int common, int end, int want) {
         auto hit = index.choose(common, end);

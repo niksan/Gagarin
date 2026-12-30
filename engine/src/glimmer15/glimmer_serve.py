@@ -96,7 +96,7 @@ class Runner:
             if getattr(args, flag, False):
                 cmd.append("--" + flag.replace("_", "-"))
         for flag in ("cvec", "cvec_scale", "cvec_layers", "gguf", "draft_gguf", "kv_type", "vram_budget",
-                     "draft_pair_scale", "host_ffn_layers", "ffn_cache_until"):
+                     "draft_pair_scale", "host_ffn_layers", "ffn_cache_until", "ubatch"):
             value = getattr(args, flag, None)
             if value is not None:
                 cmd.extend(["--" + flag.replace("_", "-"), str(value)])
@@ -165,6 +165,9 @@ class Runner:
         policy = Policy(request)
         effort = request.get("reasoning_effort", self.args.reasoning_effort)
         urls = []
+        reuse = request.get("prefix_cache", True)
+        if type(reuse) is not bool:
+            fail("prefix_cache must be boolean")
         ids = self.format.encode(request.get("messages"), effort, policy=policy, images=urls)
         if urls:
             if metal:
@@ -188,9 +191,11 @@ class Runner:
         if "seed" in params and (type(params["seed"]) is not int or
                                  not -(2**63) <= params["seed"] < 2**64):
             fail("seed must be a 64-bit integer")
-        feedback = bool(policy.stops)
+        # A closed SSE client must not keep the only CUDA slot decoding to
+        # the end of a 512K window. The runner can stop between draft rounds.
+        feedback = bool(policy.stops or (stream and not metal))
         params.update(ids=ids, max_tokens=limit, stream=stream or feedback,
-                      feedback=feedback, reuse=request.get("prefix_cache", True))
+                      feedback=feedback, reuse=reuse)
         if metal:
             metal.prepare(params)
         meta = dict(id="chatcmpl-" + uuid.uuid4().hex, created=int(time.time()), model=MODEL)
@@ -269,7 +274,7 @@ class Handler(BaseHTTPRequestHandler):
     def reply(self, status, body):
         data = json.dumps(body, ensure_ascii=False).encode()
         self.send_response(status)
-        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
@@ -298,7 +303,7 @@ class Handler(BaseHTTPRequestHandler):
             if not started:
                 started = True
                 self.send_response(200)
-                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
                 self.send_header("Cache-Control", "no-cache")
                 self.send_header("Connection", "close")
                 self.end_headers()
@@ -368,6 +373,8 @@ def main():
     if not metal:
         parser.add_argument("--draft-tree", action="store_true",
                             help="Experimental DFlash-2 tree verification, one CUDA GPU and INT8 KV")
+        parser.add_argument("--ubatch", type=int, choices=(16, 64, 128, 256, 512),
+                            help="Limit CUDA prefill rows, including adaptive prefill")
         parser.add_argument("--fast-prefill", action="store_true",
                             help="Experimental wide GGUF prompt tails, one CUDA GPU and INT8 KV")
         parser.add_argument("--fast-tree-attention", action="store_true",

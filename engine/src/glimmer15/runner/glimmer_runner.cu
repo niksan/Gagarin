@@ -4,6 +4,7 @@
 #include "glimmer/tp/norm_exchange.hpp"
 #include "glimmer/tp/tp.hpp"
 #include "glimmer/kernels/linear.cuh"
+#include "glimmer/kernels/embedding.cuh"
 #include "glimmer/prefill/linear.hpp"
 #include "glimmer/prefill/transport.hpp"
 #include "glimmer/weights/weights.hpp"
@@ -54,36 +55,6 @@ void require(bool ok,string why){if(!ok)throw std::runtime_error(why);}
 double now(){return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();}
 int env(const char* key,int fallback){return getenv(key)?std::stoi(getenv(key)):fallback;}
 
-__global__ void lookup(l::Weight w,const int *ids,B *out,const t::State *from,bool raw=false){
-    int r=blockIdx.x,token=ids[(from?from->pos:0)+r];
-    if(unsigned(token)>=V)return;
-    float sum=0;
-    B v[13];
-    #pragma unroll
-    for(int j=0;j<13;++j){
-        int col=j*512+threadIdx.x;
-        if(w.l.ggml==30)v[j]=reinterpret_cast<const B*>(w.codes)[token*H+col];
-        else{
-            auto h=w.meta[w.l.param(token,col)];
-            int q=(w.codes[w.l.code(token,col)]>>((col&1)*4))&15;
-            v[j]=B((q+__half2float(__ushort_as_half(h.offset)))*__half2float(__ushort_as_half(h.scale)));
-        }
-        sum+=float(v[j])*float(v[j]);
-    }
-    if(raw){
-        for(int j=0;j<13;j++)out[r*H+512*j+threadIdx.x]=v[j];
-        return;
-    }
-    __shared__ float tmp[16];
-    for(int k=16;k;k/=2)sum+=__shfl_xor_sync(~0u,sum,k);
-    if(!(threadIdx.x%32))tmp[threadIdx.x/32]=sum;
-    __syncthreads();
-    sum=tmp[threadIdx.x%16];
-    for(int k=8;k;k/=2)sum+=__shfl_xor_sync(~0u,sum,k);
-    float inv=1.f/sqrtf(sum/H+1e-5f);
-    #pragma unroll
-    for(int j=0;j<13;++j)out[r*H+512*j+threadIdx.x]=B(float(v[j])*inv);
-}
 // lookup skips negative IDs. Do not apply the text embedding norm again.
 __global__ void scatter_image(const int* ids,const t::State* state,const B* image,B* out){
     int row=blockIdx.x, token=ids[state->pos+row];
@@ -346,13 +317,17 @@ struct Arena {
             cerr<<"mapped input embedding bytes "<<codes+meta<<" in host RAM\n";
             return {p.layout,device,reinterpret_cast<Params*>(device+codes)};
         }
-        if(a.ggml!=30||env("GLIMMER_GPU_EMBED",0))return weight(a);
-        size_t size=size_t(a.n)*a.k*2;
+        if(a.ggml!=30&&a.ggml!=12)return weight(a);
+        // Keep the original row order. Projection tiles have a different
+        // layout even when they use the same GGUF quantization type.
+        size_t size=size_t(a.n)*(a.k/256)*a.bytes256;
+        Layout layout{a.n,a.k,0,a.ggml};
+        if(env("GLIMMER_GPU_EMBED",0))return {layout,alloc<uint8_t>(size,a.codes),nullptr};
         CU(cudaHostAlloc(&pinned,size,cudaHostAllocMapped|cudaHostAllocPortable));
         std::memcpy(pinned,a.codes,size);
         uint8_t *device=nullptr;
         CU(cudaHostGetDevicePointer(&device,pinned,0));
-        return {{a.n,a.k,0,30},device,nullptr};
+        return {layout,device,nullptr};
     }
     ~Arena(){
         for(auto p:ptr)cudaFree(p);
@@ -562,7 +537,7 @@ struct Rank: t::Linear {
         link=mesh.large.links[id];
         full=mesh.all[id];attn=na<n?mesh.pairs[id/2][id%2]:full;
         batch=((teacher&&!env("GLIMMER_TF_WIDE",0))||sim||directed||getenv("GLIMMER_AUDIT"))?16:env("GLIMMER_PREFILL",512);
-        require(batch==16||batch==64||batch==128||batch==256||batch==512,"invalid prefill width");
+        require(PrefillPlan::valid_width(batch),"invalid prefill width");
         if(batch>128){
             string method=getenv("GLIMMER_PP_METHOD")?getenv("GLIMMER_PP_METHOD"):"exact";
             select_method(method,env("GLIMMER_PP_TILE",0));
@@ -998,7 +973,7 @@ struct Rank: t::Linear {
         return cudaGetLastError();
     }
     static cudaError_t embed(void *u,const int *ids,B *y,cudaStream_t st){
-        lookup<<<16,512,0,st>>>(((Rank*)u)->embedding,ids,y,nullptr,env("GLIMMER_DRAFT_RAW",1));
+        embedding::launch(((Rank*)u)->embedding,ids,y,nullptr,16,st,env("GLIMMER_DRAFT_RAW",1));
         return cudaGetLastError();
     }
     static cudaError_t dhead(void *u,const B *x,d::Candidate *y,cudaStream_t st){
@@ -1012,14 +987,14 @@ struct Rank: t::Linear {
     }
     static cudaError_t verify(void *u,const d::State*,const int *ids,int*,B*,cudaStream_t st){
         auto& r=*(Rank*)u;
-        lookup<<<16,512,0,st>>>(r.embedding,ids,r.w.res,nullptr);
+        embedding::launch(r.embedding,ids,r.w.res,nullptr,16,st);
         r.engine->shadow(16,st,true,r.tree);return cudaGetLastError();
     }
     static cudaError_t publish(void *u,const d::State *s,cudaStream_t st){
         ((Rank*)u)->engine->commit(&s->commit_k,st);return cudaGetLastError();
     }
     void prefill(int rows,bool last,bool with_draft,int pad=0,bool wide_tail=false){
-        lookup<<<rows,512,0,stream>>>(embedding,prompt,w.res,w.state);
+        embedding::launch(embedding,prompt,w.res,&w.state->pos,rows,stream);
         if(image)scatter_image<<<rows,512,0,stream>>>(prompt,w.state,image,w.res);
         skip_head=!last||directed;
         head_rows=rows-pad;
@@ -1041,7 +1016,7 @@ struct Rank: t::Linear {
     void round(bool serial){
         mark(serial?"verify":"draft");
         if(serial){
-            lookup<<<1,512,0,stream>>>(embedding,&state->anchor,w.res,nullptr);
+            embedding::launch(embedding,&state->anchor,w.res,nullptr,1,stream);
             engine->shadow(1,stream);engine->commit(0,stream);
             advance_serial<<<1,1,0,stream>>>(state,buf->target,out);
         }else{
@@ -1062,7 +1037,7 @@ struct Rank: t::Linear {
             if(directed){
                 // Acceptance on a fixed trajectory. Every row that can be
                 // committed has the same input as the proposal. No LM head.
-                lookup<<<16,512,0,stream>>>(embedding,prompt,w.res,w.state);
+                embedding::launch(embedding,prompt,w.res,&w.state->pos,16,stream);
                 skip_head=true;engine->shadow(16,stream);skip_head=false;
                 teacher_ids<<<1,16,0,stream>>>(state,prompt,buf->target);
             }else CU(verify(this,state,buf->ids,buf->target,w.taps,stream));
@@ -1278,7 +1253,7 @@ struct Session {
             require(batch>128,"method override needs wide batch");
             r.select_method(test.pp_method,test.pp_tile);
         });
-        require(batch==16||batch==64||batch==128||batch==256||batch==512,"prefill limit");
+        require(PrefillPlan::valid_width(batch),"prefill limit");
         int suffix=p-cached;
         if(!extended||!cached)
             while(batch>128&&suffix<batch)batch/=2;
@@ -1635,7 +1610,13 @@ void fit_memory(const Weights& wt,const Weights& dr,int devices,int capacity,con
     const double usable=budget*.96;
     double weights=0;
     for(auto* w:{&wt,&dr}){
-        for(auto& [name,m]:w->matrices())if(m.ggml!=30)weights+=double(m.n)*(m.k/256)*m.bytes256;
+        for(auto& [name,m]:w->matrices()){
+            // Embeddings are mapped from RAM by default and replicated
+            // in full on each device when --gpu-embed is selected.
+            bool embed=name=="model.language_model.embed_tokens";
+            if(embed&&!env("GLIMMER_GPU_EMBED",0))continue;
+            weights+=double(m.n)*(m.k/256)*m.bytes256*(embed?devices:1);
+        }
         for(auto& [name,t]:w->views())weights+=double(t.bytes)*devices;
     }
     const bool draft=!dr.matrices().empty(),forced=getenv("GLIMMER_KV")&&string(getenv("GLIMMER_KV"))!="auto";
@@ -1647,7 +1628,12 @@ void fit_memory(const Weights& wt,const Weights& dr,int devices,int capacity,con
         if(sampled_draft)fixed+=80.*1048576;
         return ((weights+kv)/devices+rows+fixed)/1048576+(draft?755:685);
     };
-    for(int batch:{512,256,128})for(bool wide:{true,false}){
+    // The chosen width must match the allocation. A pre-existing
+    // GLIMMER_PREFILL used to override the plan after the fit check.
+    int fixed=env("GLIMMER_PREFILL",0);
+    require(!getenv("GLIMMER_PREFILL")||PrefillPlan::valid_width(fixed),"invalid prefill width");
+    for(int batch:{512,256,128,64,16})for(bool wide:{true,false}){
+        if(fixed?batch!=fixed:batch<128)continue;
         if(forced&&wide!=(string(getenv("GLIMMER_KV"))=="int8"))continue;
         if(need(wide,batch)>usable)continue;
         setenv("GLIMMER_KV",wide?"int8":"q4",1);
@@ -1656,7 +1642,8 @@ void fit_memory(const Weights& wt,const Weights& dr,int devices,int capacity,con
             <<", prefill "<<batch<<", estimated "<<int(need(wide,batch))<<" MiB\n";
         return;
     }
-    throw std::runtime_error("needs about "+std::to_string(int(need(false,128)))+" MiB per GPU for context "+
+    bool wide=forced&&string(getenv("GLIMMER_KV"))=="int8";
+    throw std::runtime_error("needs about "+std::to_string(int(need(wide,fixed?fixed:128)))+" MiB per GPU for context "+
                              std::to_string(capacity)+", lower --max-ctx or use a smaller quantization");
 }
 #endif
@@ -1673,7 +1660,7 @@ int main(int argc,char** argv){
         bool pair_scale_set=false,fast_prefill=false,draft_tree=false;
         bool adaptive_prefill=false,fast_tree_attention=false;
         double budget=0; // MiB for the whole process on each GPU
-        int devices=1,capacity=12288;
+        int devices=1,capacity=12288,ubatch=0;
         int pos=1;
         for(int i=1;i<argc;i++){
             string key=argv[i];
@@ -1683,6 +1670,11 @@ int main(int argc,char** argv){
             else if(key=="--draft-tree")draft_tree=true;
             else if(key=="--fast-tree-attention")fast_tree_attention=draft_tree=true;
             else if(key=="--adaptive-prefill")adaptive_prefill=fast_prefill=true;
+            else if(key=="--ubatch"||key.rfind("--ubatch=",0)==0){
+                if(key=="--ubatch")require(++i<argc,"missing --ubatch value");
+                ubatch=PrefillPlan::parse_width(key=="--ubatch"?argv[i]:key.c_str()+9);
+                require(ubatch!=0,"invalid --ubatch (expected 16, 64, 128, 256 or 512)");
+            }
             else if(key=="--draft-pair-scale"){
                 require(++i<argc,"missing --draft-pair-scale value");
                 char* end=nullptr;
@@ -1761,7 +1753,7 @@ int main(int argc,char** argv){
         if(serve?argc!=2:(argc!=3&&argc!=8)){
             cerr<<"glimmer_runner MODEL_ROOT PLAN.txt | MODEL_ROOT 1|2|4|hybrid serial|graph|eager a8|mix|qad|a16 fp32|bf16 TOKENS IDS.json\n"
                 <<"glimmer_runner MODEL_ROOT --serve-stdio [--gpus 1|2|4] [--capacity N] [--host-embed] [--serial-sampling] [--draft-pair-scale S] [--fast-prefill] [--adaptive-prefill] [--draft-tree] [--fast-tree-attention] [--host-ffn-layers N]\n"
-                <<"       [--ffn-cache-until N] [--overlap-ffn] [--mapped-draft-tables] [--bounded-prefix]\n"
+                <<"       [--ffn-cache-until N] [--overlap-ffn] [--mapped-draft-tables] [--bounded-prefix] [--ubatch 16|64|128|256|512]\n"
                 <<"GGUF: --gguf FILE [--draft-gguf FILE | --no-draft] [--max-ctx N] [--kv-type q4|int8|auto] [--vram-budget 12G]\n"
                 <<"Options: [--cvec FILE.gguf] [--cvec-scale S] [--cvec-layers FIRST:LAST]\n";
             return 2;
@@ -1803,6 +1795,10 @@ int main(int argc,char** argv){
         }else tests.push_back({argv[2],argv[3],argv[4],argv[5],argv[7],std::stoi(argv[6])});
         require(serve||!tests.empty(),"no tests");
         for(auto& t:tests){t.load();cap=std::max(cap,int(t.ids.size())+t.tokens+16);}
+        if(ubatch){
+            ubatch=PrefillPlan::fit_width(ubatch,serve?capacity:cap);
+            setenv("GLIMMER_PREFILL",std::to_string(ubatch).c_str(),1);
+        }
         double started=now();
         bool need_draft=(serve&&!no_draft)||std::any_of(tests.begin(),tests.end(),[](const Case& t){
             return t.mode!="serial"&&!getenv("GLIMMER_TEACHER");
@@ -1817,14 +1813,16 @@ int main(int argc,char** argv){
                        serve&&devices==1&&!no_draft&&!serial_sampling);
 #endif
         if(serve){
-            if(adaptive_prefill)setenv("GLIMMER_PREFILL","512",1);
+            if(adaptive_prefill&&!ubatch)setenv("GLIMMER_PREFILL","512",1);
             Session session(devices,false,wt,dr,capacity);
             session.adaptive_prefill=adaptive_prefill;
             session.ranks[0]->cfg.fast_tree_attention=fast_tree_attention;
             session.fast_prefill=fast_prefill;
             if(draft_tree)session.ranks[0]->enable_tree();
             for(auto& rank:session.ranks)rank->model.selector.pair_scale=draft_pair_scale;
-            cout<<"{\"ready\":true,\"capacity\":"<<capacity<<"}"<<std::endl;
+            cout<<"{\"ready\":true,\"capacity\":"<<capacity;
+            if(ubatch)cout<<",\"ubatch\":"<<session.ranks[0]->batch;
+            cout<<"}"<<std::endl;
             string line;
             while(std::getline(std::cin,line)){
                 if(line=="QUIT")break;
