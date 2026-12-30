@@ -10,22 +10,24 @@ struct Tile {
     uint8_t* p;
     // Little-endian bit fields at a byte offset. Fields never overlap.
     void bits(int offset,int bit,unsigned value){
-        for(int i=bit/8;value<<(bit%8);i++){
-            unsigned x=value<<(bit%8);
-            p[offset+i]|=x&255;
-            value=x>>8;
-            bit=0;
-        }
+        // A field is at most 16 bits. Avoid a data-dependent loop over
+        // bytes, particularly the branch on a zero field.
+        auto dst=p+offset+bit/8;
+        unsigned x=value<<(bit%8);
+        dst[0]|=uint8_t(x);
+        if(x>>8)dst[1]|=uint8_t(x>>8);
+        if(x>>16)dst[2]|=uint8_t(x>>16);
     }
-    // Four columns share a word, one per byte, for SIMD masks.
+    // Both layouts keep each field inside a byte. Four columns share
+    // a word in the SIMD mask layout, one column per byte.
     void plane(int offset,int width,int lane,int s,int j,unsigned value){
         int group=2*s+j/4,per=8/width;
-        bits(offset+lane*8*width+4*(group/per),8*(j%4)+width*(group%per),value);
+        p[offset+lane*8*width+4*(group/per)+j%4]|=uint8_t(value<<(width*(group%per)));
     }
     // Eight columns share a word, one per nibble, for PRMT selectors.
     void nibble(int offset,int width,int lane,int s,int j,unsigned value){
         int per=4/width;
-        bits(offset+lane*8*width+4*(s/per),4*j+width*(s%per),value);
+        p[offset+lane*8*width+4*(s/per)+j/2]|=uint8_t(value<<(4*(j%2)+width*(s%per)));
     }
     // Sixteen six-bit fields in three words. The last one uses the gaps.
     void six(int offset,int i,unsigned value){
@@ -40,17 +42,15 @@ void block(int type,int r,const uint8_t* x,Tile z){
     // Eight 7-bit fields per lane in planes of 4, 2 and 1 bytes. Fields 0-3
     // fill the word, 4-6 the rest, and the last one uses the 4+3 spare bits.
     auto seven=[&](int offset,int lane,int s,unsigned value){
-        auto low=[&](int bit,unsigned v){
-            for(int k=0;v>>k;k++)if((v>>k)&1){
-                int at=bit+k;
-                if(at<32)z.bits(offset+4*lane,at,1);
-                else if(at<48)z.bits(offset+128+2*lane,at-32,1);
-                else z.bits(offset+192+lane,at-48,1);
-            }
-        };
-        if(s<4)low(7*s,value);
-        else if(s<7)low(32+7*(s-4),value);
-        else{low(28,value&15);low(53,value>>4);}
+        if(s<4)z.bits(offset+4*lane,7*s,value);
+        else if(s<6)z.bits(offset+128+2*lane,7*(s-4),value);
+        else if(s==6){
+            z.bits(offset+128+2*lane,14,value&3);
+            z.bits(offset+192+lane,0,value>>2);
+        }else{
+            z.bits(offset+4*lane,28,value&15);
+            z.bits(offset+192+lane,5,value>>4);
+        }
     };
     for(int s=0;s<8;s++)for(int t=0;t<4;t++){
         int lane=4*r+t,i=4*s+t;
@@ -59,7 +59,7 @@ void block(int type,int r,const uint8_t* x,Tile z){
         case 18:{
             auto q=x+2;
             unsigned a=u32(q+64+4*s);
-            for(int j=0;j<2;j++)z.bits(lane*16,16*s+8*j,q[2*i+j]);
+            std::memcpy(z.p+lane*16+2*s,q+2*i,2);
             seven(512,lane,s,(a>>(7*t))&127);
             if(!t)z.bits(736+4*r,4*s,a>>28);
             break;
@@ -81,7 +81,7 @@ void block(int type,int r,const uint8_t* x,Tile z){
         case 21:
             // Two nine-bit indices sit 16 bits apart after one mask and merge.
             for(int j=0;j<2;j++){
-                z.bits(lane*16+4*(s/2),8*(s%2)+16*j,x[2+2*i+j]);
+                z.p[lane*16+4*(s/2)+s%2+2*j]=x[2+2*i+j];
                 z.bits(768+lane*2,s+8*j,(x[66+s]>>(2*t+j))&1);
             }
             each([&](int j){z.plane(512,1,lane,s,j,(x[74+i]>>j)&1);});
