@@ -1,7 +1,6 @@
 #include "request.hpp"
 #include <nlohmann/json.hpp>
 #include <algorithm>
-#include <charconv>
 #include <cmath>
 #include <numeric>
 
@@ -15,9 +14,16 @@ static size_t leading_ids(const std::string& line,int capacity,int vocab,std::ve
     ids.clear();
     auto p=line.data()+sizeof(prefix)-1,end=line.data()+line.size();
     while(p<end && ids.size()<size_t(capacity)){
-        unsigned id;
-        auto [next,error]=std::from_chars(p,end,id);
-        if(error!=std::errc{} || next==end || (*p=='0' && next-p>1) || id>=unsigned(vocab))return 0;
+        // A Muse token ID has at most six digits. Fall back to the
+        // general JSON parser for every other form, including overflow.
+        if(*p<'0'||*p>'9')return 0;
+        unsigned id=*p-'0';
+        auto next=p+1;
+        while(next<end && *next>='0' && *next<='9'){
+            if(next-p==6)return 0;
+            id=id*10+(*next++-'0');
+        }
+        if(next==end || (*p=='0' && next-p>1) || id>=unsigned(vocab))return 0;
         ids.push_back(int(id));
         if(*next==']' && end-next>=2 && next[1]==',')return size_t(next+2-line.data());
         if(*next!=',')return 0;
@@ -87,22 +93,28 @@ bool parse_request(const std::string& line,int capacity,int vocab,
 
 // Input scores have already been rounded and soft-capped by the target.
 int Options::sample(const std::vector<float>& logits){
-    std::vector<int> ids(logits.size());
+    const bool sorted=top_p<1 && top_k>0 && top_k<=256 && size_t(top_k)<logits.size();
+    std::vector<int> ids(sorted?size_t(top_k):logits.size());
     std::iota(ids.begin(),ids.end(),0);
     auto better=[&](int a,int b){
         return logits[a]==logits[b]?a<b:logits[a]>logits[b];
     };
-    // With nucleus sampling the kept IDs must be sorted anyway. For
-    // small k a heap avoids partitioning and rewriting the full vocabulary.
-    const bool sorted=top_p<1 && top_k>0 && top_k<=256 && size_t(top_k)<ids.size();
     if(sorted){
-        std::partial_sort(ids.begin(),ids.begin()+top_k,ids.end(),better);
-        ids.resize(top_k);
+        // Keep only k indices. Candidates arrive in increasing ID order,
+        // so an equal logit never displaces the earlier ID at the cutoff.
+        std::make_heap(ids.begin(),ids.end(),better);
+        for(int i=top_k;i<int(logits.size());i++){
+            if(logits[i]<=logits[ids.front()])continue;
+            std::pop_heap(ids.begin(),ids.end(),better);
+            ids.back()=i;
+            std::push_heap(ids.begin(),ids.end(),better);
+        }
+        std::sort_heap(ids.begin(),ids.end(),better);
     }else if(top_k && size_t(top_k)<ids.size()){
         std::nth_element(ids.begin(),ids.begin()+top_k,ids.end(),better);
         ids.resize(top_k);
     }
-    double peak=logits[*std::min_element(ids.begin(),ids.end(),better)];
+    double peak=logits[sorted?ids.front():*std::min_element(ids.begin(),ids.end(),better)];
     if(min_p>0){
         double cutoff=peak+temperature*std::log(min_p);
         ids.erase(std::remove_if(ids.begin(),ids.end(),[&](int i){return logits[i]<cutoff;}),ids.end());

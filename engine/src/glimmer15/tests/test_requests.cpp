@@ -86,11 +86,15 @@ int main() try {
        !request(R"(, 45 ], "max_tokens":1})") || ids.back()!=45 ||
        !request(R"(],"max_tokens":1,"ids":[42]})") || ids!=std::vector<int>{42})
         throw std::runtime_error("JSON fallback");
+    if(!request(R"(,99999,100000,202047],"max_tokens":3})") ||
+       ids[4096]!=99999 || ids[4097]!=100000 || ids.back()!=202047 ||
+       request(R"(,1000000],"max_tokens":1})"))
+        throw std::runtime_error("decimal ID boundaries");
     // Ties at the top-k boundary must favour smaller IDs. Check the
     // sorted CDF against a full sort with the same draws.
     std::vector<float> logits(4096);
     for(int i=0;i<4096;i++)logits[i]=(i*37%43)*0.1f;
-    for(int k:{1,16,64,256}){
+    for(int k:{1,2,16,64,127,255,256,257}){
         glimmer::Options sample,reference;
         sample.top_k=k;
         reference.top_k=0;
