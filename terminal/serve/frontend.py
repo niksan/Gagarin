@@ -418,11 +418,34 @@ def _mark_deep(v, tags: dict[str, str] = LITERAL_TAGS):
     return v
 
 
+def _has_angle_tag(text: str, tags: dict[str, str]) -> bool:
+    # A long source file may contain only a few comparisons. Check those
+    # positions instead of searching the whole file for every control token.
+    candidates = tuple(tags)
+    pos, minimum = text.find("<"), 0
+    while pos >= 0:
+        if pos < minimum:
+            # More than one opener per 128 characters scanned. Search the
+            # remaining dense markup in C instead of looping over each '<'.
+            return any(text.find(tag, pos) >= 0 for tag in tags)
+        if text.startswith(candidates, pos):
+            return True
+        pos = text.find("<", pos + 1)
+        minimum += 128
+    return False
+
+
 def _has_tag(v, tags: dict[str, str], angle_only: bool) -> bool:
     if isinstance(v, str):
-        if angle_only and "<" not in v:
-            return False
-        return any(tag in v for tag in tags)
+        if angle_only:
+            if "<" not in v:
+                return False
+            if len(v) >= 1024 and v.count("<", 0, 128) <= 1:
+                return _has_angle_tag(v, tags)
+        for tag in tags:
+            if tag in v:
+                return True
+        return False
     if isinstance(v, dict):
         return any(_has_tag(x, tags, angle_only) for x in v.values())
     if isinstance(v, list):
@@ -2594,7 +2617,10 @@ class OutputParser:
         answer outside code).  Prose that names the misspelled tag, or any other follower, is left as it was.  Returns the tail of
         an opener still arriving (held back by feed)."""
         start = max(0, len(self.buf) - fresh - _PREFIX_LOOKBACK)
-        if "<tool" not in self.buf[start:]:
+        # A misspelling can first be distinguished at character six (the
+        # shortest tail held below). The ordinary <tool_call> needs no repair.
+        window = self.buf[start:]
+        if "<toolc" not in window and "<tool-" not in window:
             return ""
         buf = self.buf
         pos, out = start, []
@@ -2631,6 +2657,13 @@ class OutputParser:
     def feed(self, delta: str) -> list[Event]:
         if self._held:
             delta, self._held = self._held + delta, ""
+        # With no partial tag, ordinary text can go straight to the line tracker.
+        # Calls in reasoning await a follower. In the answer a newline or indent
+        # can belong to a call and a leading newline may need to be dropped.
+        elif not self.buf and delta and "<" not in delta:
+            if ((self.state == "reasoning" and not self.pending) or
+                    (self.state == "content" and not self.lead and delta[-1] not in "\n \t")):
+                return [Event(self.state, self._track(delta))]
         self.buf += delta
         if self.schemas and delta:
             self._held = self._prefixed(len(delta))

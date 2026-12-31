@@ -39,7 +39,8 @@ __global__ void shortlist(const float *scores,const int *ids,int width,
     for(int j=0;j<items;j++){
         int i=blockIdx.x*group+threadIdx.x*items+j;
         keys[j]=i<width?scores[row*width+i]:-CUDART_INF_F;
-        tokens[j]=i<width?ids[row*width+i]:-1;
+        // On the first pass, the input column is the token ID.
+        tokens[j]=i<width?(ids?ids[row*width+i]:i):-1;
     }
     Sort(storage).SortDescendingBlockedToStriped(keys,tokens);
     if(threadIdx.x<keep){
@@ -105,6 +106,24 @@ __global__ void choose(const int *order,int width,const double *sums,int count,
 }
 }
 
+bool bind_shortlist(Workspace& w,int vocab,int top_k,void* scratch,size_t bytes){
+    if(top_k<1||top_k>keep||vocab<group||!scratch)return false;
+    size_t entries=0;
+    for(int width=vocab;width>keep;){
+        width=((width+group-1)/group)*keep;
+        entries+=size_t(rows)*width;
+    }
+    const size_t cdf_bytes=sizeof(double)*rows*keep;
+    if(bytes<entries*(sizeof(float)+sizeof(int))+cdf_bytes)return false;
+    w.ids=nullptr;
+    w.offsets=nullptr;
+    w.scores=static_cast<float*>(scratch);
+    w.order=reinterpret_cast<int*>(w.scores+entries);
+    w.temp=w.order+entries;
+    w.bytes=cdf_bytes;
+    return true;
+}
+
 cudaError_t initialize(Workspace& w,int vocab,cudaStream_t st){
     init<<<(rows*vocab+tile-1)/tile,tile,0,st>>>(vocab,w.offsets,w.ids);
     auto rc=cudaGetLastError();
@@ -118,6 +137,7 @@ cudaError_t initialize(Workspace& w,int vocab,cudaStream_t st){
 cudaError_t sample(const Workspace& w,int vocab,Params params,const draft::State* state,
                    const float* logits,int* target,cudaStream_t st){
     const int count=params.top_k?params.top_k:vocab;
+    if(!w.ids&&(count>keep||vocab<group))return cudaErrorInvalidValue;
     if(count==1)return cudaSuccess; // The head already wrote the argmax.
     const float *scores=logits;
     const int *order=w.ids,*greedy=nullptr;

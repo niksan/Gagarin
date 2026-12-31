@@ -369,13 +369,16 @@ struct Rank: t::Linear {
     bool collect_logits=false;
     sampling::Workspace sampler{};
     sampling::Params sample_params{};
-    void enable_sampling(){
-        if(sampler.temp)return;
+    void enable_sampling(int top_k){
+        if(sampler.ids)return; // A full workspace handles every later request.
+        if(!sampler.draws)sampler.draws=mem.alloc<double>(2*sampling::page);
+        // Verification and sampling use the same stream. The projection
+        // scratch is dead until the next round starts.
+        if(sampling::bind_shortlist(sampler,V,top_k,scratch,size))return;
         sampler.offsets=mem.alloc<int>(d::M+1);
         sampler.ids=mem.alloc<int>(d::M*V);
         sampler.order=mem.alloc<int>(d::M*V);
         sampler.scores=mem.alloc<float>(d::M*V);
-        sampler.draws=mem.alloc<double>(2*sampling::page);
         CU(sampling::initialize(sampler,V,stream));
         sampler.temp=mem.alloc<char>(sampler.bytes);
     }
@@ -1298,7 +1301,7 @@ struct Session {
             r.sample_params={};
             if(sampled_draft){
                 r.use();
-                r.enable_sampling();
+                r.enable_sampling(options->top_k);
                 r.sample_params={p,options->top_k,options->temperature,options->top_p,options->min_p,
                                  r.tree?r.tree->depth:nullptr};
             }

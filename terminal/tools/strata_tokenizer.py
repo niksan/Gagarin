@@ -21,6 +21,7 @@ if sys.platform == "win32":
     sys.modules["_wmi"] = None
 
 import bisect
+import itertools
 import json
 import pathlib
 import sys
@@ -355,6 +356,24 @@ class Tokenizer:
         # so the scan below works on a local and no longer re-reads `self` once per symbol pair.
         ranks_get = self.ranks.get
         parts = list(word)
+        if len(parts) >= 8:
+            # A merge changes only its two neighbouring ranks. Keep the
+            # remaining ranks, including equal ones in left-to-right order.
+            missing = sys.maxsize
+            pairs = [ranks_get(p, missing) for p in itertools.pairwise(parts)]
+            while pairs:
+                rank = min(pairs)
+                if rank == missing:
+                    break
+                i = pairs.index(rank)
+                merged = parts[i] + parts.pop(i + 1)
+                parts[i] = merged
+                pairs.pop(i)
+                if i:
+                    pairs[i - 1] = ranks_get((parts[i - 1], merged), missing)
+                if i < len(pairs):
+                    pairs[i] = ranks_get((merged, parts[i + 1]), missing)
+            return parts
         while len(parts) > 1:
             best, best_rank = None, None
             for i in range(len(parts) - 1):
@@ -366,7 +385,7 @@ class Tokenizer:
             parts[best:best + 2] = [parts[best] + parts[best + 1]]
         return parts
 
-    HEAP_MIN = 64       # words up to this many symbols keep the scan above, unchanged
+    HEAP_MIN = 64       # larger words use _bpe_heap instead of scanning for the minimum
 
     def _bpe_heap(self, word: str) -> list[str]:
         """_bpe's result in O(n log n): the symbols as a linked list, every adjacent pair with a rank in a heap
@@ -425,7 +444,11 @@ class Tokenizer:
         for piece in self._split(text):
             got = cache.get(piece)
             if got is None:
-                mapped = "".join(BYTE_TO_UNICODE[b] for b in piece.encode("utf-8"))
+                if piece.isascii() and piece.isprintable():
+                    # Bytes 33..126 map to themselves. Only space changes.
+                    mapped = piece.replace(" ", BYTE_TO_UNICODE[32])
+                else:
+                    mapped = "".join(map(BYTE_TO_UNICODE.__getitem__, piece.encode("utf-8")))
                 if self.ignore_merges and mapped in self.ids:
                     got = [self.ids[mapped]]
                 else:

@@ -44,7 +44,93 @@ constexpr auto sign_pairs=[]{
         table[q]|=uint32_t((q>>j)&1)<<(8*(j%4)+j/4);
     return table;
 }();
-void block(int type,int r,const uint8_t* x,Tile z){
+// Pack the eight IQ3_XXS sign selectors of a lane into its 4+2+1
+// byte planes. Selector 7 fills the gaps in the first and last planes.
+void iq3_xxs(int r,const uint8_t* x,Tile z){
+    unsigned scales=0;
+    for(int s=0;s<8;s++){
+        unsigned a=u32(x+66+4*s);
+        scales|=(a>>28)<<(4*s);
+        for(int t=0;t<4;t++)
+            std::memcpy(z.p+(4*r+t)*16+2*s,x+2+8*s+2*t,2);
+    }
+    for(int t=0;t<4;t++){
+        int lane=4*r+t;
+        auto get=[&](int s){return (u32(x+66+4*s)>>(7*t))&127;};
+        unsigned a=get(0)|(get(1)<<7)|(get(2)<<14)|(get(3)<<21)|(get(7)<<28);
+        unsigned b=get(4)|(get(5)<<7)|(get(6)<<14);
+        for(int j=0;j<4;j++)z.p[512+lane*4+j]=uint8_t(a>>(8*j));
+        z.p[640+lane*2]=uint8_t(b);
+        z.p[641+lane*2]=uint8_t(b>>8);
+        z.p[704+lane]=uint8_t((b>>16)|((get(7)>>4)<<5));
+    }
+    for(int j=0;j<4;j++)z.p[736+4*r+j]=uint8_t(scales>>(8*j));
+    std::memcpy(z.p+768+2*r,x,2);
+}
+
+// The two low index bytes from adjacent IQ3_S steps are interleaved.
+// Collect the ninth bits for all eight steps before writing each plane.
+void iq3_s(int r,const uint8_t* x,Tile z){
+    for(int t=0;t<4;t++){
+        int lane=4*r+t;
+        unsigned hi=0;
+        for(int s=0;s<8;s+=2){
+            auto in=x+2+8*s+2*t;
+            auto out=z.p+16*lane+2*s;
+            out[0]=in[0];out[1]=in[8];
+            out[2]=in[1];out[3]=in[9];
+            for(int j=0;j<2;j++){
+                unsigned pair=(x[66+s+j]>>(2*t))&3;
+                hi|=((pair&1)|((pair&2)<<7))<<(s+j);
+            }
+        }
+        z.p[768+2*lane]=uint8_t(hi);
+        z.p[769+2*lane]=uint8_t(hi>>8);
+        for(int s=0;s<8;s+=4){
+            const auto* signs=x+74+4*s+t;
+            uint32_t v=sign_pairs[signs[0]]|(sign_pairs[signs[4]]<<2)
+                |(sign_pairs[signs[8]]<<4)|(sign_pairs[signs[12]]<<6);
+            auto out=z.p+512+lane*8+4*(s/4);
+            for(int j=0;j<4;j++)out[j]=uint8_t(v>>(8*j));
+        }
+    }
+    std::memcpy(z.p+832+4*r,x+106,4);
+    std::memcpy(z.p+864+2*r,x,2);
+}
+
+// A Q3_K pair contains two columns. Transpose their low/high nibbles
+// together, both for the 2-bit codes and for the extra bit plane.
+void q3_k(int r,const uint8_t* x,Tile z){
+    for(int t=0;t<4;t++){
+        int lane=4*r+t;
+        for(int j=0;j<4;j++){
+            auto q=x+8*t+2*j;
+            auto split=[&](int offset,const uint8_t* src){
+                auto dst=z.p+offset+j;
+                dst[0]=(src[0]&15)|(src[1]<<4);
+                dst[4]=(src[0]>>4)|(src[1]&240);
+            };
+            split(16*lane,q+32);
+            split(16*lane+8,q+64);
+            split(512+8*lane,q);
+        }
+    }
+    for(int i=0;i<16;i++){
+        auto q=x+96;
+        unsigned v=(q[i%8]>>(4*(i/8)))&15;
+        v|=((q[8+i%4]>>(2*(i/4)))&3)<<4;
+        int s=i/2,word=768+8*r+4*(i%2),rest=832+4*r+2*(i%2);
+        if(s<5)z.bits(word,6*s,v);
+        else if(s<7)z.bits(rest,6*(s-5),v);
+        else{z.bits(word,30,v&3);z.bits(rest,12,v>>2);}
+    }
+    std::memcpy(z.p+864+2*r,x+108,2);
+}
+template<int type>
+void block(int r,const uint8_t* x,Tile z){
+    if(type==18)return iq3_xxs(r,x,z);
+    if(type==21)return iq3_s(r,x,z);
+    if(type==11)return q3_k(r,x,z);
     auto row=[&](int offset,int stride,const uint8_t* src,int bytes){
         std::memcpy(z.p+offset+r*stride,src,bytes);
     };
@@ -65,14 +151,6 @@ void block(int type,int r,const uint8_t* x,Tile z){
         int lane=4*r+t,i=4*s+t;
         auto each=[&](auto f){for(int j=0;j<8;j++)f(j);};
         switch(type){
-        case 18:{
-            auto q=x+2;
-            unsigned a=u32(q+64+4*s);
-            std::memcpy(z.p+lane*16+2*s,q+2*i,2);
-            seven(512,lane,s,(a>>(7*t))&127);
-            if(!t)z.bits(736+4*r,4*s,a>>28);
-            break;
-        }
         case 16:{
             auto q=x+2+8*s;
             unsigned a=u32(q+4);
@@ -86,20 +164,6 @@ void block(int type,int r,const uint8_t* x,Tile z){
             z.bits(lane*8,8*s,x[2+i]);
             each([&](int j){z.nibble(256,1,lane,s,j,(x[34+i]>>j)&1);});
             z.bits(512+lane*2,2*s,(x[66+s]>>(2*t))&3);
-            break;
-        case 21:
-            // Two nine-bit indices sit 16 bits apart after one mask and merge.
-            for(int j=0;j<2;j++){
-                z.p[lane*16+4*(s/2)+s%2+2*j]=x[2+2*i+j];
-                z.bits(768+lane*2,s+8*j,(x[66+s]>>(2*t+j))&1);
-            }
-            if(s%4==0){
-                const auto* signs=x+74+i;
-                uint32_t v=sign_pairs[signs[0]]|(sign_pairs[signs[4]]<<2)
-                    |(sign_pairs[signs[8]]<<4)|(sign_pairs[signs[12]]<<6);
-                auto out=z.p+512+lane*8+4*(s/4);
-                for(int j=0;j<4;j++)out[j]=uint8_t(v>>(8*j));
-            }
             break;
         case 19:{
             unsigned h=u16(x+34+2*s);
@@ -128,12 +192,6 @@ void block(int type,int r,const uint8_t* x,Tile z){
         case 10:
             each([&](int j){z.plane(0,2,lane,s,j,(x[16+32*(s/4)+8*t+j]>>(2*(s%4)))&3);});
             break;
-        case 11:
-            each([&](int j){
-                z.nibble(0,2,lane,s,j,(x[32+32*(s/4)+8*t+j]>>(2*(s%4)))&3);
-                z.nibble(512,1,lane,s,j,(x[8*t+j]>>s)&1);
-            });
-            break;
         case 23:
             // PRMT selectors: four consecutive nibbles in each half word.
             each([&](int j){z.bits(lane*32+4*s,4*j,(x[8+16*s+8*(t%2)+j]>>(4*(t/2)))&15);});
@@ -146,10 +204,18 @@ void block(int type,int r,const uint8_t* x,Tile z){
             });
             break;
         case 14:
-            each([&](int j){
-                z.plane(0,4,lane,s,j,(x[64*(s/4)+32*(s%2)+8*t+j]>>(4*((s/2)%2)))&15);
-                z.plane(1024,2,lane,s,j,(x[128+32*(s/4)+8*t+j]>>(2*(s%4)))&3);
-            });
+            // Each pair of 4-column halves supplies the low nibbles
+            // for two steps. The high plane interleaves two-bit fields.
+            if(s%4<2)for(int j=0;j<4;j++){
+                auto q=x+64*(s/4)+32*(s%2)+8*t+j;
+                auto dst=z.p+32*lane+4*s+j;
+                dst[0]=(q[0]&15)|(q[4]<<4);
+                dst[8]=(q[0]>>4)|(q[4]&240);
+                auto h=x+128+32*(s/4)+8*t+j;
+                unsigned a=h[0]>>(4*(s%2)),b=h[4]>>(4*(s%2));
+                z.p[1024+16*lane+8*(s/4)+4*(s%2)+j]=
+                    (a&3)|((b&3)<<2)|((a&12)<<2)|((b&12)<<4);
+            }
             break;
         case 8:std::memcpy(z.p+lane*64+8*s,x+34*s+2+8*t,8);break;
         default:throw std::invalid_argument("GGUF tile type");
@@ -160,11 +226,9 @@ void block(int type,int r,const uint8_t* x,Tile z){
         return min?(q[s+4]>>4)|((q[s]>>6)<<4):(q[s+4]&15)|((q[s-4]>>6)<<4);
     };
     switch(type){
-        case 18:row(768,2,x,2);break;
         case 16:row(512,2,x,2);break;
         case 17:row(512,8,x+66,8);row(576,2,x,2);break;
         case 22:row(576,8,x+74,8);row(640,2,x,2);break;
-        case 21:row(832,4,x+106,4);row(864,2,x,2);break;
         case 19:row(384,2,x,2);break;
         case 29:{
             // The FP16 scale is spread over the high nibbles of four words.
@@ -178,18 +242,6 @@ void block(int type,int r,const uint8_t* x,Tile z){
             // Scales of columns 0-15 and 16-31 of each step are separate words.
             for(int i=0;i<16;i++)z.p[512+16*r+8*(i%2)+i/2]=x[i];
             row(640,4,x+80,4);
-            break;
-        case 11:
-            for(int i=0;i<16;i++){
-                auto q=x+96;
-                unsigned v=(q[i%8]>>(4*(i/8)))&15;
-                v|=((q[8+i%4]>>(2*(i/4)))&3)<<4;
-                int s=i/2,word=768+8*r+4*(i%2),rest=832+4*r+2*(i%2);
-                if(s<5)z.bits(word,6*s,v);
-                else if(s<7)z.bits(rest,6*(s-5),v);
-                else{z.bits(word,30,v&3);z.bits(rest,12,v>>2);}
-            }
-            row(864,2,x+108,2);
             break;
         case 23:
             for(int s=0;s<8;s++){
@@ -212,19 +264,42 @@ void block(int type,int r,const uint8_t* x,Tile z){
         case 8:for(int s=0;s<8;s++)row(2048+2*s,16,x+34*s,2);break;
     }
 }
-}
-void pack_tiles(int type,const uint8_t* src,size_t pitch,int rows,int blocks,
-                const int* order,uint8_t* dst){
-    size_t bytes=tile_bytes(type);
-    if(!bytes||rows%16)throw std::invalid_argument("GGUF tile geometry");
+// Select the layout once per matrix. Keeping the type constant through
+// the row loop also removes the switch inside each packed block.
+template<int Type>
+void pack(const uint8_t* src,size_t pitch,int rows,int blocks,const int* order,uint8_t* dst){
+    constexpr size_t bytes=tile_bytes(Type);
     #pragma omp parallel for schedule(static)
     for(int n=0;n<rows/8;n++)for(int b=0;b<blocks;b++){
         Tile z{dst+(size_t(n/2)*blocks*2+2*b+n%2)*bytes};
         std::memset(z.p,0,bytes);
         for(int r=0;r<8;r++){
             size_t row=order?order[8*n+r]:8*n+r;
-            block(type,r,src+row*pitch+b*bytes/8,z);
+            block<Type>(r,src+row*pitch+b*bytes/8,z);
         }
+    }
+}
+}
+void pack_tiles(int type,const uint8_t* src,size_t pitch,int rows,int blocks,
+                const int* order,uint8_t* dst){
+    if(rows%16)throw std::invalid_argument("GGUF tile geometry");
+    switch(type){
+        case 8:return pack<8>(src,pitch,rows,blocks,order,dst);
+        case 10:return pack<10>(src,pitch,rows,blocks,order,dst);
+        case 11:return pack<11>(src,pitch,rows,blocks,order,dst);
+        case 12:return pack<12>(src,pitch,rows,blocks,order,dst);
+        case 13:return pack<13>(src,pitch,rows,blocks,order,dst);
+        case 14:return pack<14>(src,pitch,rows,blocks,order,dst);
+        case 16:return pack<16>(src,pitch,rows,blocks,order,dst);
+        case 17:return pack<17>(src,pitch,rows,blocks,order,dst);
+        case 18:return pack<18>(src,pitch,rows,blocks,order,dst);
+        case 19:return pack<19>(src,pitch,rows,blocks,order,dst);
+        case 21:return pack<21>(src,pitch,rows,blocks,order,dst);
+        case 22:return pack<22>(src,pitch,rows,blocks,order,dst);
+        case 23:return pack<23>(src,pitch,rows,blocks,order,dst);
+        case 29:return pack<29>(src,pitch,rows,blocks,order,dst);
+        case 42:return pack<42>(src,pitch,rows,blocks,order,dst);
+        default:throw std::invalid_argument("GGUF tile geometry");
     }
 }
 }

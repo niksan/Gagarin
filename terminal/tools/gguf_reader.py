@@ -157,6 +157,33 @@ class GGUFFile:
         (n,) = self._unpack(fh, "<Q")
         return self._read(fh, n).decode("utf-8", "replace")
 
+    def _strings(self, fh, count: int) -> list[str]:
+        """Decode complete records in each buffered read of the tokenizer tables."""
+        self._count(fh, count, 8, "array strings")
+        # quant_formats.Header also accepts unbuffered range readers.
+        if count < 64 or not hasattr(fh, "peek"):
+            return [self._str(fh) for _ in range(count)]
+        unpack = struct.Struct("<Q").unpack_from
+        out = []
+        while len(out) < count:
+            buf = fh.peek(8)
+            end = min(len(buf), self._size - self._pos)
+            pos = 0
+            while pos + 8 <= end and len(out) < count:
+                n, = unpack(buf, pos)
+                stop = pos + 8 + n
+                if stop > end:
+                    break
+                out.append(buf[pos + 8:stop].decode("utf-8", "replace"))
+                pos = stop
+            if pos:
+                self._read(fh, pos)
+            # A length or string may cross a buffer boundary. The scalar
+            # reader also handles oversized strings and reports truncation.
+            if len(out) < count:
+                out.append(self._str(fh))
+        return out
+
     def _meta_type(self, t: int) -> tuple[str, int | None]:
         if t not in GGUF_META:
             raise ValueError(f"unknown metadata value type {t}")
@@ -173,7 +200,7 @@ class GGUFFile:
             if ename == "array":
                 raise ValueError("nested metadata arrays are not supported")
             if ename == "string":
-                return [self._str(fh) for _ in range(self._count(fh, count, 8, "array strings"))]
+                return self._strings(fh, count)
             self._count(fh, count, esize, "array elements")
             return list(self._unpack(fh, f"<{count}{_META_FMT[ename]}"))
         return self._unpack(fh, f"<{_META_FMT[name]}")[0]

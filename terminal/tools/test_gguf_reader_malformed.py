@@ -72,6 +72,11 @@ class MalformedHeader(unittest.TestCase):
     def test_string_array_count_past_the_end(self):
         self.refused(pad(header(0, gstr(b"k") + struct.pack("<IIQ", 9, 8, 2 ** 62), 1), 0))
 
+    def test_bad_length_after_many_complete_strings(self):
+        prefix = gstr(b"k") + struct.pack("<IIQ", 9, 8, 1001) + gstr(b"abc") * 1000
+        for last in (b"\x04\x00", struct.pack("<Q", 2 ** 63), gstr(b"xyz")[:-1]):
+            self.assertIn("header ends early", self.refused(header(0, prefix + last, 1)))
+
     def test_tensor_count_past_the_end(self):
         self.refused(header(2 ** 40))
 
@@ -110,6 +115,17 @@ class ReaderCompatibility(unittest.TestCase):
     setUp = MalformedHeader.setUp
     tearDown = MalformedHeader.tearDown
     refused = MalformedHeader.refused
+
+    def test_string_array_across_buffers_keeps_next_field_and_tensor(self):
+        items = [b"", "你好".encode(), b"\xff", b"alpha"] * 300 + [b"x" * 150000, b"last"]
+        kv = gstr(b"tokens") + struct.pack("<IIQ", 9, 8, len(items)) + b"".join(map(gstr, items))
+        kv += gstr(b"version") + struct.pack("<II", 4, 17)
+        raw = header(1, kv, 2) + tensor(b"w", 16, 0, 0)
+        self.path.write_bytes(pad(raw, 64))
+        g = GGUFFile(self.path)
+        self.assertEqual(g.metadata, {"tokens": [s.decode("utf-8", "replace") for s in items], "version": 17})
+        self.assertEqual(g.data_start, len(pad(raw, 0)))
+        self.assertEqual(g.tensors[0].name, "w")
 
     def test_supported_scalar_and_array_values(self):
         values = [(0, 'B', 255), (1, 'b', -7), (2, 'H', 65535), (3, 'h', -300),

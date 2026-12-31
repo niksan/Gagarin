@@ -35,6 +35,15 @@ int main(){
     w.draws=mem.alloc<double>(2*sampling::page);
     check(sampling::initialize(w,vocab,nullptr));
     w.temp=mem.alloc<char>(w.bytes);
+    sampling::Workspace small{};
+    small.draws=w.draws;
+    constexpr size_t shortlist_bytes=16*(12672+832+64)*8+16*64*8;
+    auto scratch=mem.alloc<char>(shortlist_bytes);
+    if(sampling::bind_shortlist(small,vocab,64,scratch,shortlist_bytes-1)||
+       sampling::bind_shortlist(small,vocab,65,scratch,shortlist_bytes)||
+       sampling::bind_shortlist(small,vocab,0,scratch,shortlist_bytes)||
+       !sampling::bind_shortlist(small,vocab,64,scratch,shortlist_bytes))
+        throw std::runtime_error("shortlist bounds");
     auto state=mem.alloc<draft::State>(1);
     auto logits=mem.alloc<float>(n);
     auto target=mem.alloc<int>(rows);
@@ -74,20 +83,26 @@ int main(){
             expected[r]=ref.sample(std::vector<float>(first,first+vocab));
         }
         check(cudaMemcpy(w.draws,draws.data(),draws.size()*sizeof(double),cudaMemcpyHostToDevice));
-        check(cudaMemcpy(target,greedy,sizeof(greedy),cudaMemcpyHostToDevice));
         sampling::Params p{32769,k,temp,top_p,min_p,tree?depths:nullptr};
         draft::State s{};
         s.pos=p.prompt+pos;
         check(cudaMemcpy(state,&s,sizeof(s),cudaMemcpyHostToDevice));
-        check(sampling::sample(w,vocab,p,state,logits,target,nullptr));
-        check(cudaMemcpy(actual,target,sizeof(actual),cudaMemcpyDeviceToHost));
-        for(int r=0;r<rows;r++){
-            if(expected[r]!=actual[r]){
-                std::fprintf(stderr,"position %d row %d top_k %d: expected %d, got %d\n",
-                             pos,r,k,expected[r],actual[r]);
-                throw std::runtime_error("target sample mismatch");
+        auto compare=[&](const sampling::Workspace& workspace){
+            check(cudaMemcpy(target,greedy,sizeof(greedy),cudaMemcpyHostToDevice));
+            check(sampling::sample(workspace,vocab,p,state,logits,target,nullptr));
+            check(cudaMemcpy(actual,target,sizeof(actual),cudaMemcpyDeviceToHost));
+            for(int r=0;r<rows;r++){
+                if(expected[r]!=actual[r]){
+                    std::fprintf(stderr,"position %d row %d top_k %d: expected %d, got %d\n",
+                                 pos,r,k,expected[r],actual[r]);
+                    throw std::runtime_error("target sample mismatch");
+                }
             }
-        }
+        };
+        compare(w);
+        if(k>0&&k<=64)compare(small);
+        else if(sampling::sample(small,vocab,p,state,logits,target,nullptr)!=cudaErrorInvalidValue)
+            throw std::runtime_error("full sort accepted a compact workspace");
     };
     test(0,1,1.,1.,0.);
     test(15,2,.6,.95,0.);

@@ -367,6 +367,26 @@ def toy() -> ST.Tokenizer:
     return ST.Tokenizer(tokens, merges)
 
 
+class PieceEncoding(unittest.TestCase):
+    def test_ascii_printable_space_controls_and_multibyte_input(self):
+        tokens = [ST.BYTE_TO_UNICODE[b] for b in range(256)]
+        space_word = tokens[32] + "abc"
+        t = ST.Tokenizer(tokens + [space_word], [], pre="qwen4")
+        for text in ("".join(map(chr, range(128))), "  !~ ", "\x1f\x7f", "\r\n\t", "ą🙂文"):
+            self.assertEqual(t.encode(text), list(text.encode()))
+        self.assertEqual(t.encode(" abc"), [256])
+
+    def test_neighbouring_ranks_and_leftmost_ties(self):
+        tokens = ["a", "b", "c", "aa", "ab", "bc", "abc", "aaa", "aaaa"]
+        rules = ["a a", "b c", "a bc", "a b", "aa a", "aa aa"]
+        t = ST.Tokenizer(tokens, rules, pre="qwen4")
+        rng = random.Random(351)
+        for n in (7, 8, 9, 15, 63, 64, 65):
+            for word in ("a" * n, ("abc" * n)[:n], "".join(rng.choices("abc", k=n))):
+                with self.subTest(word=word):
+                    self.assertEqual(t._bpe(word), t._bpe_heap(word))
+
+
 class PieceCache(unittest.TestCase):
     def test_same_ids_cold_warm_and_off(self):
         rng = random.Random(7)

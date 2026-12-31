@@ -18,6 +18,9 @@ struct Workspace {
     void *temp;
     size_t bytes;
 };
+// Use transient storage after the projection kernels for a small top-k.
+// The draws still need their own persistent allocation across replays.
+bool bind_shortlist(Workspace&,int vocab,int top_k,void* scratch,size_t bytes);
 // Query the workspace outside of stream capture. The sort and the CDF use
 // the same temporary storage in successive phases of one stream.
 cudaError_t initialize(Workspace&,int vocab,cudaStream_t stream);
