@@ -831,6 +831,11 @@ def configure_batch_telemetry_env(env: dict, cfg: dict, override: bool | None) -
         env.pop("STRATA_BATCH_TELEMETRY", None)
 
 
+def _prompt_id_csv(ids) -> str:
+    """Format the engine's decimal IDs, including int() coercion for non-native integers."""
+    return ",".join([str(t) if type(t) is int else str(int(t)) for t in ids])
+
+
 class StrataEngine:
     """The resident engine: `strata --serve` reads `GEN <max_new> <ids>` lines and streams `T <id>` lines, then
     `DONE ...`.  Requests are serialized by the service's FIFO, so one pipe is enough.
@@ -2183,7 +2188,7 @@ class StrataEngine:
                 total += len(prompt)
                 picked.append((slot, prompt))
         for slot, prompt in picked:
-            self._send(f"BCO {slot} {','.join(str(int(t)) for t in prompt)}")
+            self._send(f"BCO {slot} {_prompt_id_csv(prompt)}")
         if picked:
             print(f"[strata] coalesce: {len(picked)} waiting prompt(s) ({total - len(lead_prompt)} tokens) read with this "
                   f"request's {len(lead_prompt)}", flush=True)
@@ -2400,7 +2405,7 @@ class StrataEngine:
                     deadline = getattr(cancel, "_strata_queue_deadline", None)
                     if deadline is not None and time.monotonic() >= deadline:
                         raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
-                    self._send(f"{head} {','.join(str(int(t)) for t in prompt)}")
+                    self._send(f"{head} {_prompt_id_csv(prompt)}")
                     if deadline is not None:
                         cancel._strata_queue_deadline = None
                     started = getattr(cancel, "_strata_queue_started", None)
@@ -2544,7 +2549,7 @@ class StrataEngine:
                     self._last_done = None                  # (#879: this admission's DONE decides below)
                     if COALESCE_PREFILL > 1 and not embeddings:
                         self._coalesce(cancel, prompt)
-                    self._send(f"{head} {','.join(str(int(t)) for t in prompt)}")
+                    self._send(f"{head} {_prompt_id_csv(prompt)}")
                     if deadline is not None:
                         cancel._strata_queue_deadline = None
                     started = getattr(cancel, "_strata_queue_started", None)
@@ -2792,9 +2797,13 @@ class StrataEngine:
         if b not in agreed:
             h = self.slot_held[b]
             lo, hi = 0, min(len(h), len(prompt))
+            if hi and h[0] != prompt[0]:
+                hi = 0
             while lo < hi:
                 mid = (lo + hi + 1) // 2
-                if h[:mid] == prompt[:mid]:
+                # Positions below lo already match. Recopying them on every
+                # probe costs O(n log n) for long prompts with a small edit.
+                if h[lo:mid] == prompt[lo:mid]:
                     lo = mid
                 else:
                     hi = mid - 1
@@ -2946,7 +2955,7 @@ class StrataEngine:
             if embeddings or int(max_new) != 0:
                 raise ValueError("prefill_only is a text prompt and max_new 0")
             head = "GEN 0 prefill=1"
-        line = f"{head} {','.join(str(int(t)) for t in ids)}\n"   # (a bad id stays the request's own ValueError)
+        line = f"{head} {_prompt_id_csv(ids)}\n"   # (a bad id stays the request's own ValueError)
         try:
             self.proc.stdin.write(line)
             self.proc.stdin.flush()

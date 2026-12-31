@@ -349,6 +349,31 @@ class PickSlot(unittest.TestCase):
         e.slot_group = [0] * n
         return e
 
+    def test_slot_agreement_checks_every_cut_and_reuses_the_answer(self):
+        e = self.engine(2)
+        for size in (0, 1, 2, 63, 64, 65, 257):
+            held = list(range(size))
+            e.slot_held = [held, held + [42]]
+            for cut in range(size + 1):
+                prompt = held[:cut] + [-1] + held[cut + 1:]
+                known = {}
+                self.assertEqual(e._slot_agree(0, prompt, known), cut)
+                self.assertEqual(e._slot_agree(1, prompt, known), cut)
+                self.assertEqual(known, {0: cut, 1: cut})
+                self.assertEqual(e._slot_agree(0, held[:cut], {}), cut)
+
+    def test_decimal_prompt_ids_preserve_coercion_and_bad_input(self):
+        class SpecialInt(int):
+            def __str__(self):
+                return "bad"
+        ids = [0, -4, 248319, "00017", True, False, 8.9, SpecialInt(9)]
+        self.assertEqual(server._prompt_id_csv(iter(ids)), "0,-4,248319,17,1,0,8,9")
+        self.assertEqual(server._prompt_id_csv([]), "")
+        with self.assertRaises(ValueError):
+            server._prompt_id_csv([1, "bad"])
+        with self.assertRaises(TypeError):
+            server._prompt_id_csv([None])
+
     def test_the_slot_that_holds_the_conversation(self):
         e = self.engine(3)
         e.slot_held = [[1, 2, 3], [], [1, 2, 3, 4, 5]]
