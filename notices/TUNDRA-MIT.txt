@@ -1,6 +1,7 @@
 Tundra (https://github.com/alesha-pro/Tundra)
 
 Adaptations of packed Q4_K embedding lookup and prefill controls (0d8242025), and Anthropic compatibility (e1cbf2478).
+Also covers adaptations of logit quality metrics (ae38e0d2c), strict GPU ID parsing (3747d9690) and Inkling multi-slot DSpark ingest (224908537).
 
 MIT License
 
