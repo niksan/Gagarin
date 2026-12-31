@@ -92,7 +92,14 @@ def request(url, messages, stream=False, **kwargs):
             assert done and result and finish
     assert message["role"] == "assistant"
     assert not RAW.search(message.get("content") or "")
-    assert not RAW.search(message.get("reasoning_content") or "")
+    reasoning = message.get("reasoning_content") or ""
+    if finish == "tool_calls" and message.get("tool_calls"):
+        # A self turn can quote the ATEM syntax while deciding which tool
+        # to use. Only the native recipient creates a call. Still reject
+        # leaked channel markers, and check every real call below.
+        assert not re.search(r"<\||</?think>", reasoning)
+    else:
+        assert not RAW.search(reasoning)
     usage, stats = result["usage"], result["timings"]
     assert usage["total_tokens"] == usage["completion_tokens"] + usage["prompt_tokens"]
     assert usage["prompt_tokens_details"]["cached_tokens"] == stats["cached_tokens"]
@@ -127,6 +134,7 @@ class Live(unittest.TestCase):
     def check_calls(self, message, finish, cities):
         self.assertEqual(finish, "tool_calls")
         calls = message["tool_calls"]
+        self.assertEqual(len(calls), len(cities))
         self.assertEqual(len({c["id"] for c in calls}), len(cities))
         actual = []
         for c in calls:

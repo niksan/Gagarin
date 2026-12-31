@@ -399,8 +399,8 @@ with the previous prompt and restores the longest common prefix. At least
 one input token always runs to recover next-token logits. Global target KV
 stays in device memory. Local target and draft KV use different rings.
 The runner copies completed prompt windows to host RAM before they wrap,
-then restores the last 2048 rows ending at the match. It excludes speculative
-and generated rows. Host storage grows in 2048-token pages up to the largest
+then restores the missing rows in the 2048-row window ending at the match.
+It excludes speculative and generated rows. Host storage grows in 2048-token pages up to the largest
 prompt seen (about 59 KiB per token on one rank, 39.5 KiB per token per rank
 with split attention). Use `"reuse":false` for a cold pass. The resulting
 prompt still becomes the next cache entry. `cached_tokens` reports the actual
@@ -421,8 +421,8 @@ The following JSON fields are optional.
 - `stream:true` sends a `{"delta":[...]}` line after the first token and
   each decode round, followed by the normal final record with all IDs.
   With `feedback:true` the runner waits for a line containing `next` or
-  `stop` after **every** delta. The HTTP frontend uses this only for stop
-  strings. A client must drain the final record before the next request.
+  `stop` after **every** delta. The CUDA HTTP frontend uses feedback for stop
+  strings and for cancellation when a streaming client disconnects. A client must drain the final record before the next request.
 - For local parity tests, setting `GLIMMER_STDIO_LOGITS` to a writable file
   appends 202048 FP32 first-token scores per greedy request. Use a fresh
   file and disable this diagnostic for normal serving.
@@ -432,6 +432,7 @@ assistant/tool history with the installed chat template. The template
 supports `low`, `medium`, `high` and `xhigh`. Recipient priming implements
 `enable_thinking`. Self messages become `reasoning_content`, commentary and
 user messages become `content`, and ATEM invocations become `tool_calls`.
+A self message may quote ATEM syntax. Only tool recipients produce calls.
 The frontend accepts auto, none, required and named tool choices. It
 serializes requests and can stream SSE deltas while the model runs. See
 the [HTTP examples](../../../../GLIMMER.md#local-openai-compatible-api).

@@ -20,6 +20,29 @@ def param(key, value):
 
 
 class ProtocolStreamTest(unittest.TestCase):
+    def test_quoted_atem_in_self_never_becomes_a_call_or_public_text(self):
+        quoted = OPEN + param("n", "99") + CLOSE
+        actual = OPEN + param("n", "7") + CLOSE
+        raw = (" to=self<|message|>" + quoted + "<|eom|><|start|>assistant" +
+               HEAD + actual + "<|eot|>")
+        for width in (1, 7, len(raw)):
+            events = []
+            ch = Channels(Policy(dict(tools=[TOOL], tool_choice="required")), events.append)
+            for i in range(0, len(raw), width):
+                ch.feed(raw[i:i + width])
+            msg, reason = ch.finish()
+            self.assertEqual(reason, "tool_calls")
+            self.assertIsNone(msg["content"])
+            self.assertEqual(msg["reasoning_content"], quoted)
+            call, = msg["tool_calls"]
+            self.assertEqual(json.loads(call["function"]["arguments"]), {"n": 7})
+            self.assertEqual([e for e in events if "tool_calls" in e],
+                             [dict(tool_calls=[dict(index=0, **call)])])
+            self.assertFalse(any("content" in e for e in events))
+        with self.assertRaisesRegex(ValueError, "unexpected ATEM"):
+            Channels(Policy(dict(tools=[TOOL])), lambda _: None).feed(
+                " to=user<|message|>" + quoted)
+
     def test_text_snapshots_and_deltas(self):
         events = []
         ch = Channels(Policy(dict(stop="STOP")), events.append)
