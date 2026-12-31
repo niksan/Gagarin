@@ -849,12 +849,11 @@ def with_component_engine(cfg: dict) -> dict:
     return cfg
 
 
-def _history_call_names(req) -> list:
-    """The tool names a request's own conversation called, in order, on any of the three routes: Chat Completions (an assistant
+def _history_call_names(req, declared=()) -> list:
+    """The tool names a conversation called, in order, excluding those already declared. Supports Chat Completions (an assistant
     message's tool_calls), Anthropic (an assistant message's tool_use blocks) and Responses (function_call / custom_tool_call
     input items, a namespace in front as `namespace.name`).  #6120: a name every call of which the client REFUSED (its result says the tool does not
     exist: `AI_NoSuchToolError: Model tried to call unavailable tool 'edit'`) is not a tool the client has and is left out."""
-    names = []
     calls = []          # (name, call id)
     results = {}        # call id -> the text of its result
     for message in req.get("messages") or []:
@@ -885,12 +884,12 @@ def _history_call_names(req) -> list:
             calls.append((name, item.get("call_id")))
     kept = {}
     for name, call_id in calls:
-        refused = call_id is not None and call_id in results and _refusal(results[call_id])
-        kept[name] = kept.get(name, False) or not refused
-    for name, _ in calls:
-        if kept.get(name) and name not in names:
-            names.append(name)
-    return names
+        # A refusal matters only for a missing tool with no successful call yet.
+        # Keep the first call's position even if a later call was the first success.
+        has_result = call_id is not None and call_id in results
+        if name not in declared and not kept.get(name):
+            kept[name] = not has_result or not _refusal(results[call_id])
+    return [name for name, accepted in kept.items() if accepted]
 
 
 def _result_text(content) -> str:
@@ -921,11 +920,8 @@ def with_history_tools(tools, req) -> list:
         return tools
     try:
         have = {t.get("name") for t in tools if isinstance(t, dict)}
-        extra = []
-        for name in _history_call_names(req):
-            if isinstance(name, str) and name and name not in have:
-                have.add(name)
-                extra.append({"name": name, "parameters": {"type": "object", "properties": {}}})
+        extra = [{"name": name, "parameters": {"type": "object", "properties": {}}}
+                 for name in _history_call_names(req, have) if isinstance(name, str) and name]
         return [*tools, *extra] if extra else tools
     except Exception:
         return tools

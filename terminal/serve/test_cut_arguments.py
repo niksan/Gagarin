@@ -165,7 +165,7 @@ class ValidHistoriesRenderAsBefore(unittest.TestCase):
             new = chat_prompt("write_file", raw, [WRITE])
             real = frontend.tool_arguments
             try:
-                frontend.tool_arguments = lambda r, declared=None: old_tool_arguments(r)
+                frontend.tool_arguments = lambda r, declared=None, *, tools=None, name=None: old_tool_arguments(r)
                 old = chat_prompt("write_file", raw, [WRITE])
             finally:
                 frontend.tool_arguments = real

@@ -661,13 +661,26 @@ def declared_parameters(tools, name):
     return None
 
 
-def tool_arguments(raw, declared=None) -> dict:
+def _recover_history_arguments(raw, declared, tools, name) -> dict:
+    # Only a malformed JSON argument needs a schema lookup. Valid histories can have
+    # hundreds of calls and dozens of declarations (including nested namespaces).
+    if declared is None and tools:
+        declared = declared_parameters(tools, name)
+    if declared is None or "arguments" not in declared:
+        cut = cut_arguments(raw)
+        if cut is not None:
+            return cut
+    return {"arguments": raw}
+
+
+def tool_arguments(raw, declared=None, *, tools=None, name=None) -> dict:
     """A call's arguments from a client's history -> the mapping the template renders (all three APIs).  A JSON object
     (as text or already parsed) is used as it is; empty is {}.  Text that starts like an object but is not valid JSON, a
     call max_tokens cut short, gives the members it still holds (cut_arguments): the model sees the call it wrote, with
     its parameters, not a parameter called "arguments" it would then write itself (soak 11-17: after a dozen cut calls in
     a history the model wrote {"arguments": "<json>"} calls).  `declared` = the tool's parameter names
-    (declared_parameters), None when unknown: a tool that really has a parameter "arguments" keeps the old form.
+    (or looked up from tools and name only on JSON errors), None when unknown. A tool with an "arguments" parameter
+    keeps the old form.
     Anything else (a list, a number, prose) is kept as text under "arguments" instead of refusing the whole
     conversation (#510)."""
     if raw is None or (isinstance(raw, str) and not raw.strip()):
@@ -678,11 +691,7 @@ def tool_arguments(raw, declared=None) -> dict:
         try:
             value = json.loads(raw)
         except ValueError:
-            if declared is None or "arguments" not in declared:
-                cut = cut_arguments(raw)
-                if cut is not None:
-                    return cut
-            return {"arguments": raw}
+            return _recover_history_arguments(raw, declared, tools, name)
         return value if isinstance(value, dict) else {"arguments": raw}
     return {"arguments": json.dumps(raw, ensure_ascii=False)}
 
@@ -768,8 +777,9 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
                 fn = c.get("function", c)
                 if not isinstance(fn, dict):
                     raise ValueError("tool_calls must be a list of objects (each with a \"function\" object)")
-                calls.append({"function": {"name": fn.get("name"),
-                                           "arguments": tool_arguments(fn.get("arguments"), declared_parameters(req.get("tools"), fn.get("name")))},
+                name = fn.get("name")
+                calls.append({"function": {"name": name,
+                                           "arguments": tool_arguments(fn.get("arguments"), tools=req.get("tools"), name=name)},
                               "_call_id": c.get("id")})
             out["tool_calls"] = calls
         messages.append(out)
@@ -963,8 +973,9 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
                     text.append(added)
                     parts.append({"type": "text", "text": added})
             elif kind == "tool_use":
-                calls.append({"function": {"name": block.get("name"),
-                                           "arguments": tool_arguments(block.get("input"), declared_parameters(req.get("tools"), block.get("name")))},
+                name = block.get("name")
+                calls.append({"function": {"name": name,
+                                           "arguments": tool_arguments(block.get("input"), tools=req.get("tools"), name=name)},
                               "_call_id": block.get("id")})
             elif kind == "tool_result":
                 # A tool's image (Claude Code's Read of a picture) reaches the encoder like a user's, as the OpenAI
