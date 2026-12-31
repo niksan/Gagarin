@@ -175,6 +175,18 @@ class FormatTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             value({"type": "number"}, "1e999")
 
+    def test_id_only_encoding_matches_single_sequence(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        tok = self.fmt.tok
+        source = "e\u0301\n你好 🌎 Пример<|eot|><|start|>def words(): return 10\t" * 250
+        for n in (0, 1, 4095, 4096, 4097, len(source)):
+            text = source[:n]
+            expected = tok.encode(text, add_special_tokens=False).ids
+            self.assertEqual(self.fmt._ids(text), expected)
+        with patch.object(self.fmt, "tok", SimpleNamespace(encode=tok.encode)):
+            self.assertEqual(self.fmt._ids(source), expected)
+
     def test_prefix_ids_match_full_render_for_followups_and_edits(self):
         from unittest.mock import Mock
         fmt = ChatFormat(root, prefix_id_limit=32768)
@@ -190,7 +202,8 @@ class FormatTest(unittest.TestCase):
             expected = self.fmt.encode(messages, "high", **kw)
             got = fmt.encode(messages, "high", **kw)
             self.assertEqual(got, expected)
-            return sum(len(call.args[0]) for call in fmt.tok.encode.call_args_list)
+            return (sum(len(c.args[0]) for c in fmt.tok.encode.call_args_list)
+                    + sum(len(text) for c in fmt.tok.encode_batch_fast.call_args_list for text in c.args[0]))
 
         self.assertGreater(compare([system, user]), len(source))
         self.assertLess(compare([system, question]), 1024)

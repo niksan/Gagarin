@@ -131,13 +131,20 @@ class ChatFormat:
             current_date=date or datetime.now(timezone.utc).date().isoformat())
         return self._encode_text(text + policy.prefix, reuse and not images, for_runner)
 
+    def _ids(self, text):
+        # The runner needs only IDs. Skip offset tracking for large inputs,
+        # without splitting the text or changing normalization and merges.
+        if len(text) >= 4096 and hasattr(self.tok, "encode_batch_fast"):
+            return self.tok.encode_batch_fast([text], add_special_tokens=False)[0].ids
+        return self.tok.encode(text, add_special_tokens=False).ids
+
     def _encode_text(self, text, reuse, for_runner=False):
         # Split only between two adjacent, atomic template control tokens.
         boundary = "<|eot|><|start|>"
         pos = text.rfind(boundary) if reuse and self.prefix_id_limit else -1
         if pos < 4096:
             self._prefix = None
-            return self.tok.encode(text, add_special_tokens=False).ids
+            return self._ids(text)
 
         # A long last question gets its own segment within the single entry.
         # An edit can drop just that segment, a retry can reuse both.
@@ -174,12 +181,12 @@ class ChatFormat:
             old = ()
             extra = text[start:end]
             digest.update(extra.encode())
-            ids = self.tok.encode(extra, add_special_tokens=False).ids if extra else []
+            ids = self._ids(extra) if extra else []
             parts.append(_PrefixPart.extend(end, digest.digest(), matched, ids, for_runner))
             start = end
 
         self._prefix = parts if sum(p.count for p in parts) <= self.prefix_id_limit else None
-        tail = self.tok.encode(text[start:], add_special_tokens=False).ids
+        tail = self._ids(text[start:])
         if for_runner:
             return _WireIds(parts, tail)
         ids = parts[0].data.tolist()
@@ -329,7 +336,8 @@ class Runner:
                 send(dict(**meta, object="chat.completion.chunk",
                           choices=[dict(index=0, delta=delta, finish_reason=finish)]))
 
-        channels = Channels(policy, chunk)
+        # Streaming sends every text delta and uses only the finish reason.
+        channels = Channels(policy, chunk, collect=not stream)
         decoder = DecodeStream(skip_special_tokens=False)
         if urls:
             params["image_rows"] = sum(h * w for _, _, (h, w) in images)

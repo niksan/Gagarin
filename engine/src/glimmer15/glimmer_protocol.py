@@ -227,8 +227,9 @@ class Channels:
     boundaries = ("<|eom|>", "<|eot|>", "<|end_of_text|>", "<|start|>")
     text_tags = ("<think>", "</think>", "<atem:", "</atem:", "<|")
 
-    def __init__(self, policy, emit):
+    def __init__(self, policy, emit, *, collect=True):
         self.policy, self.emit = policy, emit
+        self.collect = collect
         self.buffer = policy.prefix
         self.recipient = None
         self.inline_thought = 0
@@ -250,6 +251,9 @@ class Channels:
 
     def text(self, key, value):
         if not value:
+            return
+        if not self.collect:
+            self.emit({key: value})
             return
         if self._message is None:
             self._text[key].write(value)
@@ -289,30 +293,34 @@ class Channels:
                 self.calls.append(call)
             return
         private = name == "self"
+        text = self.buffer
         stops = () if private else self.policy.stops
         for stop in stops:
-            pos = self.buffer.find(stop)
+            pos = text.find(stop)
             if pos >= 0:
-                self.buffer = self.buffer[:pos]
+                self.buffer = text = text[:pos]
                 self.stopped = True
-        tags = self.text_tags if "<" in self.buffer else ()
-        if tags and not private and re.search(r"</?atem:", self.buffer):
+        tags = self.text_tags if "<" in text else ()
+        if tags and not private and re.search(r"</?atem:", text):
             fail("unexpected ATEM in text channel")
         # Hold possible prefixes of delimiters until the next fragment.
         hold = 0
         if not self.stopped and (tags or stops):
             words = tags if final else (*stops, *tags)
             for word in words:
-                for k in range(min(len(self.buffer), len(word)-1), hold, -1):
-                    if self.buffer.endswith(word[:k]):
+                # Without the first character, no suffix can begin this word.
+                if word[0] not in text:
+                    continue
+                for k in range(min(len(text), len(word)-1), hold, -1):
+                    if text.endswith(word[:k]):
                         hold = k
                         break
         if final and (not truncated or hold == 1):
             hold = 0
-        split = len(self.buffer)-hold
+        split = len(text)-hold
         if not private or self.policy.thinking is not False:
-            self.text("reasoning_content" if private else "content", self.buffer[:split])
-        self.buffer = self.buffer[split:]
+            self.text("reasoning_content" if private else "content", text[:split])
+        self.buffer = text[split:]
 
     def feed(self, fragment):
         if self._pending is not None:
@@ -335,6 +343,11 @@ class Channels:
                     fail("invalid recipient header")
                 self.recipient = head[3:] if head else "user"
                 self.buffer = tail
+            # Every control marker starts with '<'. Check the full buffer
+            # so markers spanning two decoded fragments still take effect.
+            if "<" not in self._buffer:
+                self.body(False)
+                return
             # Tool parameters can contain arbitrary text. Only native
             # boundaries end a function recipient, never a textual tag.
             pattern = r"<\|"

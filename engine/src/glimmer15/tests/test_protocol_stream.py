@@ -43,6 +43,52 @@ class ProtocolStreamTest(unittest.TestCase):
             Channels(Policy(dict(tools=[TOOL])), lambda _: None).feed(
                 " to=user<|message|>" + quoted)
 
+    def test_stream_only_keeps_events_and_stop_reason_across_splits(self):
+        raw = (" to=self<|message|>private STOP<|eom|><|start|>assistant to=commentary<|message|>"
+               "test<think>inner</think>🍿 ST⏹OP ignored<|eot|>")
+        for width in (1, 2, 5, 13, len(raw)):
+            def run(collect):
+                events = []
+                ch = Channels(Policy(dict(stop=["ST⏹OP", "STOP", "zz"])), events.append, collect=collect)
+                for i in range(0, len(raw), width):
+                    ch.feed(raw[i:i + width])
+                msg, reason = ch.finish()
+                if not collect:
+                    self.assertEqual(msg, dict(role="assistant", content=""))
+                else:
+                    self.assertEqual(msg["content"], "test🍿 ")
+                    self.assertEqual(msg["reasoning_content"], "private STOPinner")
+                self.assertEqual(reason, "stop")
+                return events
+            self.assertEqual(run(False), run(True))
+
+    def test_stream_only_still_checks_tools_and_public_text(self):
+        events = []
+        policy = Policy(dict(tools=[TOOL], tool_choice="required"))
+        ch = Channels(policy, events.append, collect=False)
+        ch.feed(HEAD + OPEN + param("n", "42") + CLOSE + "<|eot|>")
+        msg, reason = ch.finish()
+        self.assertEqual(reason, "tool_calls")
+        call, = msg["tool_calls"]
+        self.assertEqual(events, [dict(tool_calls=[dict(index=0, **call)])])
+        self.assertEqual(json.loads(call["function"]["arguments"]), {"n": 42})
+        with self.assertRaisesRegex(ValueError, "required tool"):
+            ch = Channels(policy, events.append, collect=False)
+            ch.feed(" to=user<|message|>plain text<|eot|>")
+            ch.finish()
+        with self.assertRaisesRegex(ValueError, "unexpected ATEM"):
+            ch = Channels(policy, events.append, collect=False)
+            ch.feed(" to=user<|message|>hello<at")
+            ch.feed("em:invoke")
+
+    def test_overlapping_stops_preserve_unmatched_prefix(self):
+        events = []
+        ch = Channels(Policy(dict(stop=["aaaaab", "aaaac", "💡!"])), events.append)
+        for part in (" to=user<|message|>", "aaaaa", "ax💡", "!", "ignored"):
+            ch.feed(part)
+        self.assertEqual(ch.finish(), (dict(role="assistant", content="aaaaaax"), "stop"))
+        self.assertEqual("".join(item["content"] for item in events), "aaaaaax")
+
     def test_text_snapshots_and_deltas(self):
         events = []
         ch = Channels(Policy(dict(stop="STOP")), events.append)

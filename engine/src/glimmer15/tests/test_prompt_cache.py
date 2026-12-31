@@ -30,7 +30,8 @@ class PromptCacheTest(unittest.TestCase):
                 tok.reset_mock()
                 got = self.cached.encode(messages, "high")
                 self.assertEqual(got, self.reference.encode(messages, "high"))
-                work = sum(len(c.args[0]) for c in tok.encode.call_args_list)
+                work = (sum(len(c.args[0]) for c in tok.encode.call_args_list)
+                        + sum(len(text) for c in tok.encode_batch_fast.call_args_list for text in c.args[0]))
                 self.assertLess(work, 1024 if question.startswith("много") else len(question) + 1024)
 
     def test_append_extends_only_new_tokens(self):
