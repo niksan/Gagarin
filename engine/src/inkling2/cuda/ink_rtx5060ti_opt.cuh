@@ -556,12 +556,13 @@ __global__ void __launch_bounds__(256) k_dspark_mix_taps_ring_slots(
     int row,
     const float* __restrict__ norm_w,
     float* __restrict__ out_ring,       // [max_slots, ring_cap, 2304]
-    const int32_t* __restrict__ slots,  // [M] (null -> slot0)
+    const int32_t* __restrict__ slots,  // original batch (null -> slot0)
     int slot0,
-    const int32_t* __restrict__ pos,    // [M]
-    int ring_cap, int M) {
-    const int m = blockIdx.x;
-    if (m >= M) return;
+    const int32_t* __restrict__ pos,    // original batch
+    int ring_cap, int M,
+    const int32_t* __restrict__ src_rows = nullptr) {
+    if (blockIdx.x >= M) return;
+    const int m = src_rows ? src_rows[blockIdx.x] : blockIdx.x;
     const int tid = threadIdx.x;
     __shared__ float sw[4], sh[32];
     if (tid == 0) {

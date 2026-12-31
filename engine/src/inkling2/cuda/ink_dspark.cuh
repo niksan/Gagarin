@@ -12,6 +12,7 @@
 #pragma once
 
 #include "ink_runner.cuh"
+#include "../ink_dspark_ring.h"
 #include "ink_dflash2.cuh"   // opt-in DFlash 2 drafter (STRATA_INK_DRAFTER=dflash2); every hook of it below starts with `if (df2)`
 
 namespace strata::ink {
@@ -1732,7 +1733,7 @@ struct InkDSpark {
             }
             h_ms_drafts        = halloc_pinned<int32_t>((size_t)ms_max_slots * 7);
             h_ms_meta          = halloc_pinned<int32_t>(ing_cap * 3 + 256);
-            ms_ing_ring_stride = ing_cap * 3 + 64;
+            ms_ing_ring_stride = ing_cap * 2 + std::max(ing_cap, (size_t)ms_max_slots * ms_frnn_cap) + 64;
             ms_ing_ring_idx    = 0;
             h_ms_ing_meta      = halloc_pinned<int32_t>(64ull * ms_ing_ring_stride);
             multislot_ready = true;
@@ -1787,10 +1788,16 @@ struct InkDSpark {
                 k_ink_kv_write<<<g, 128, 0, r.st>>>(d_kc_tmp, d_vc_tmp, ms_ing_slots, 0, ms_ing_pos, desc, cap);
             }
         }
-        k_dspark_mix_taps_ring_slots<<<cap, 256, 0, r.st>>>(
+        // The KV writes above need every token. Only the recurrent ring wraps within
+        // a prefill chunk. Use the spare part of this pinned metadata block for indices.
+        int32_t* rows = ing_buf + 2 * cap;
+        const int n = dspark_ring_rows(h_slots, h_pos, cap, ms_max_slots, ms_frnn_cap, rows);
+        if (n == 0) return;
+        if (n != cap) INK_CK(cudaMemcpyAsync(ms_ing_rows, rows, (size_t)n * sizeof(*rows), cudaMemcpyHostToDevice, r.st));
+        k_dspark_mix_taps_ring_slots<<<n, 256, 0, r.st>>>(
             taps[0], taps[1], taps[2], taps[3], fw, 3,
             (const float*)m.trunk_ptr("dspark.markov_head.dflare_norm.weight"),
-            ms_f_rnn, ms_ing_slots, 0, ms_ing_pos, ms_frnn_cap, cap);
+            ms_f_rnn, ms_ing_slots, 0, ms_ing_pos, ms_frnn_cap, n, n == cap ? nullptr : ms_ing_rows);
     }
 
     // Compact selected rows `h_src_rows[0..n_tot-1]` from r.d_taps[0..3] and ingest into multi-slot DSpark!
