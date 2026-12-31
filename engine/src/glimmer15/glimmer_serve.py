@@ -10,6 +10,7 @@ import sys
 import time
 import uuid
 from array import array
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -36,6 +37,62 @@ def add_prefill_stats(row):
     row["prefill_tok_s"] = tokens / row["pp_s"] if row["pp_s"] > 0 else 0.0
 
 
+def _compact_json(value):
+    return json.dumps(value, allow_nan=False, separators=(",", ":"))
+
+
+@dataclass
+class _PrefixPart:
+    end: int
+    digest: bytes
+    count: int
+    data: array | str
+
+    @classmethod
+    def extend(cls, end, digest, matched, ids, for_runner):
+        count = sum(p.count for p in matched) + len(ids)
+        if for_runner:
+            fragments = [p.data for p in matched]
+            if ids:
+                fragments.append(_compact_json(ids)[1:-1])
+            data = ",".join(fragments)
+        else:
+            data = array("I")
+            for p in matched:
+                data.extend(p.data)
+            data.extend(ids)
+        return cls(end, digest, count, data)
+
+
+@dataclass
+class _WireIds:
+    parts: list[_PrefixPart]
+    tail: list[int]
+
+    def __len__(self):
+        return sum(p.count for p in self.parts) + len(self.tail)
+
+
+def _request_line(params):
+    ids = params["ids"]
+    if not isinstance(ids, _WireIds):
+        return _compact_json(params) + "\n"
+
+    # Only tokenizer IDs enter the cached JSON fragments. Serialize all
+    # request-controlled values normally, including NaN checks.
+    options = params.copy()
+    del options["ids"]
+    chunks = ['{"ids":[']
+    for part in ids.parts:
+        chunks.extend((part.data, ","))
+    if ids.tail:
+        chunks.append(_compact_json(ids.tail)[1:-1])
+    else:
+        chunks.pop()  # No comma after the last ID.
+    chunks.extend(("],", _compact_json(options)[1:], "\n"))
+    return "".join(chunks)
+
+
 class ChatFormat:
     def __init__(self, root, prefix_id_limit=0):
         target = root / "packed-int4"
@@ -55,7 +112,7 @@ class ChatFormat:
             if all(t and t.special and not (t.lstrip or t.rstrip or t.single_word) for t in markers):
                 self.prefix_id_limit = prefix_id_limit
 
-    def encode(self, messages, effort, date=None, policy=None, images=None, reuse=True):
+    def encode(self, messages, effort, date=None, policy=None, images=None, reuse=True, for_runner=False):
         if effort not in EFFORTS:
             fail("unsupported reasoning_effort")
         policy = policy or Policy({})
@@ -72,36 +129,63 @@ class ChatFormat:
             messages=messages, tools=policy.tools,
             reasoning_effort=effort, add_generation_prompt=True, bos_token=self.bos,
             current_date=date or datetime.now(timezone.utc).date().isoformat())
-        return self._encode_text(text + policy.prefix, reuse and not images)
+        return self._encode_text(text + policy.prefix, reuse and not images, for_runner)
 
-    def _encode_text(self, text, reuse):
+    def _encode_text(self, text, reuse, for_runner=False):
         # Split only between two adjacent, atomic template control tokens.
-        # Keep the last question in the suffix so edits to it can reuse the
-        # whole document and the tool catalog. No cross-turn BPE guesses.
         boundary = "<|eot|><|start|>"
         pos = text.rfind(boundary) if reuse and self.prefix_id_limit else -1
-        if pos >= 0 and len(text) - pos < 1024:
-            earlier = text.rfind(boundary, 0, pos)
-            if earlier >= 4096 and pos - earlier < 1024:
-                pos = earlier
         if pos < 4096:
             self._prefix = None
             return self.tok.encode(text, add_special_tokens=False).ids
 
-        end = pos + len("<|eot|>")
+        # A long last question gets its own segment within the single entry.
+        # An edit can drop just that segment, a retry can reuse both.
+        earlier = text.rfind(boundary, 0, pos) if len(text) - pos < 1024 else -1
+        ends = []
+        if earlier >= 4096:
+            ends.append(earlier + len("<|eot|>"))
+        if earlier < 4096 or pos - earlier >= 1024:
+            ends.append(pos + len("<|eot|>"))
+
+        old = self._prefix or ()
+        parts = []
         start = 0
-        prefix = None
-        if self._prefix is not None:
-            length, digest, cached = self._prefix
-            if length <= end and hashlib.sha256(text[:length].encode()).digest() == digest:
-                start, prefix = length, cached
-        ids = prefix.tolist() if prefix is not None else []
-        if start != end:
-            ids.extend(self.tok.encode(text[start:end], add_special_tokens=False).ids)
-            self._prefix = None
-            if len(ids) <= self.prefix_id_limit:
-                self._prefix = end, hashlib.sha256(text[:end].encode()).digest(), array("I", ids)
-        ids.extend(self.tok.encode(text[end:], add_special_tokens=False).ids)
+        digest = hashlib.sha256()
+        for end in ends:
+            matched = []
+            while old and old[0].end <= end:
+                part = old[0]
+                if not text.startswith("<|start|>", part.end) or isinstance(part.data, str) != for_runner:
+                    break
+                # Cumulative digests let growing histories hash each span once.
+                candidate = digest.copy()
+                candidate.update(text[start:part.end].encode())
+                if candidate.digest() != part.digest:
+                    break
+                digest = candidate
+                matched.append(part)
+                old = old[1:]
+                start = part.end
+            if len(matched) == 1 and start == end:
+                parts.append(matched[0])
+                continue
+            # A change in segment layout invalidates the remaining old ranges.
+            old = ()
+            extra = text[start:end]
+            digest.update(extra.encode())
+            ids = self.tok.encode(extra, add_special_tokens=False).ids if extra else []
+            parts.append(_PrefixPart.extend(end, digest.digest(), matched, ids, for_runner))
+            start = end
+
+        self._prefix = parts if sum(p.count for p in parts) <= self.prefix_id_limit else None
+        tail = self.tok.encode(text[start:], add_special_tokens=False).ids
+        if for_runner:
+            return _WireIds(parts, tail)
+        ids = parts[0].data.tolist()
+        for part in parts[1:]:
+            ids.extend(part.data)
+        ids.extend(tail)
         return ids
 
     def decode(self, ids, policy=None):
@@ -207,7 +291,8 @@ class Runner:
         reuse = request.get("prefix_cache", True)
         if type(reuse) is not bool:
             fail("prefix_cache must be boolean")
-        ids = self.format.encode(request.get("messages"), effort, policy=policy, images=urls, reuse=reuse)
+        ids = self.format.encode(request.get("messages"), effort, policy=policy, images=urls,
+                                 reuse=reuse, for_runner=True)
         if urls:
             if metal:
                 fail("The experimental Metal runner accepts text only")
@@ -251,7 +336,7 @@ class Runner:
             payload, vision_stats = self.vision.features(images)
             if len(payload) != params["image_rows"] * 6656 * 2:
                 raise RuntimeError("unexpected image embedding size")
-        self.proc.stdin.write(json.dumps(params, allow_nan=False, separators=(",", ":")) + "\n")
+        self.proc.stdin.write(_request_line(params))
         row = self.read()
         if "error" in row:
             fail(row["error"])
