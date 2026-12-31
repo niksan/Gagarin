@@ -13,6 +13,33 @@ int main() try {
     if(PrefillPlan::fit_width(512,32)!=16 || PrefillPlan::fit_width(512,64)!=64 ||
        PrefillPlan::fit_width(256,200)!=128 || PrefillPlan::fit_width(64,524288)!=64)
         throw std::runtime_error("incorrect prefill capacity limit");
+    // A sliding checkpoint keeps overlapping rows in place. Compare it
+    // with an absolute reference through host and device wraparounds.
+    for(int unit:{1,32}){
+        constexpr int window=2048;
+        const int slots=window/unit+(unit>1);
+        std::array<int,window> ring{};
+        ring.fill(-1);
+        PrefixIndex saved;
+        for(int end:{257,2047,2048,2049,2079,2080,2145,4096,4111,4111,8193,32768,32899}){
+            int start=saved.save_start(0,end,window);
+            if(start!=std::max(saved.ends[0],end-window))throw std::runtime_error("redundant snapshot rows");
+            int stop=(end+unit-1)/unit;
+            for(int i=start/unit;i<stop;){
+                auto span=PrefixIndex::copy_span(i,stop,unit==1?2048:80,slots);
+                if(span.count<=0 || span.host+span.count>slots)throw std::runtime_error("bad checkpoint extent");
+                for(int j=0;j<span.count;j++)ring[span.host+j]=i+j;
+                i+=span.count;
+            }
+            saved.note(0,end);
+            for(int i=std::max(0,end-window)/unit;i<stop;i++)
+                if(ring[i%slots]!=i)throw std::runtime_error("missing or stale checkpoint row");
+            if(saved.save_start(1,end,window)!=std::max(0,end-window))
+                throw std::runtime_error("periodic checkpoint must remain complete");
+        }
+        saved.cut(1000);
+        if(saved.save_start(0,2559,window)!=511)throw std::runtime_error("reused discarded rows");
+    }
     PrefixIndex index;
     auto expect = [&](int common, int end, int want) {
         auto hit = index.choose(common, end);

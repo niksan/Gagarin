@@ -1,4 +1,5 @@
 #pragma once
+#include <algorithm>
 #include <array>
 #include <stdexcept>
 
@@ -10,6 +11,20 @@ struct PrefixIndex {
     struct Hit { int count=0, slot=-1; };
     std::array<int,1048576/stride> ends{};
     bool live=false;
+
+    // Slot 0 follows short continuations. cut() already dropped any
+    // snapshot past the common prefix, so its overlap remains valid.
+    int save_start(int slot,int end,int window) const {
+        int start=std::max(0,end-window);
+        return slot==0 && ends[0]<=end ? std::max(start,ends[0]) : start;
+    }
+    struct Span { int host,count; };
+    static Span copy_span(int i,int end,int gpu_units,int host_units){
+        // An unaligned 2048-row window occupies up to 65 INT8 blocks.
+        // Host and GPU rings wrap independently.
+        int host=i%host_units;
+        return {host,std::min({end-i,gpu_units-i%gpu_units,host_units-host})};
+    }
 
     // Packed A8 uses different kernels for 16-row decode and wide prefill.
     // Reprocess its generated suffix from a prompt checkpoint so the input

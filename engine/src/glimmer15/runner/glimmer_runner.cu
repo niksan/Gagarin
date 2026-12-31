@@ -411,9 +411,11 @@ struct Rank: t::Linear {
             auto copy=[&](void* device,int ring,int bytes,int unit){
                 int end=(from+count+unit-1)/unit;
                 for(int i=from/unit,n;i<end;i+=n){
-                    n=std::min(end-i,ring-i%ring);
+                    // Only slot 0 slides. Periodic snapshots remain contiguous.
+                    auto span=glimmer::PrefixIndex::copy_span(i,end,ring,units(unit));
+                    n=slot>0?std::min(end-i,ring-i%ring):span.count;
                     auto gpu=static_cast<char*>(device)+size_t(i%ring)*bytes;
-                    auto cpu=base+size_t(sparse?i-from/unit:i%(d::W/unit))*bytes;
+                    auto cpu=base+size_t(slot>0?i-from/unit:span.host)*bytes;
                     if(restore)CU(cudaMemcpy(gpu,cpu,size_t(n)*bytes,cudaMemcpyHostToDevice));
                     else CU(cudaMemcpy(cpu,gpu,size_t(n)*bytes,cudaMemcpyDeviceToHost));
                 }
@@ -1205,11 +1207,11 @@ struct Session {
         cout<<name<<" "<<tag<<" rows="<<written<<std::endl;
     }
     bool fast_prefill=false,adaptive_prefill=false;
-    int dense_live_from=INT_MAX;
+    int local_live_from=INT_MAX;
     glimmer::PrefixIndex checkpoints;
     vector<int> previous;
     vector<uint16_t> previous_image;
-    void run(const Case& test,Options* options=nullptr){
+    void run(Case test,Options* options=nullptr){
         bool resident=options!=nullptr;
         const bool extended=bounded_prefix||ranks.front()->allocation>standard_capacity;
         // The 256K layout has slots 9..16 available after periodic checkpoints.
@@ -1284,9 +1286,10 @@ struct Session {
         const bool prune=extended&&resident&&drafts&&!serial&&!env("GLIMMER_NO_DRAFT_SKIP",0);
         if(prune)early=std::max(0,(suffix-d::W)/batch);
         int draft_skipped=0;
-        auto input=test.ids;
-        if(pad)input.resize(input.size()+pad,200018);
-        if(directed)input.resize(input.size()+16,200018);
+        // The session owns this request. Temporarily append padding in
+        // place, then keep the unpadded IDs for reuse without a full copy.
+        const size_t real_size=test.ids.size();
+        if(pad||directed)test.ids.resize(real_size+pad+(directed?16:0),200018);
         cerr<<"case "<<test.topology<<" "<<test.mode<<" "<<test.precision<<" "<<test.wire<<" "<<test.path<<" p="<<p<<"\n";
         double origin=now();
         each([&](Rank& r){
@@ -1299,7 +1302,7 @@ struct Session {
             }
             r.collect_logits=sampling||audit;
             if(compact_limit)r.set_kv_layout(required_end<=compact_limit,cached);
-            r.reset(input,test.tokens,test.precision,test.wire,cached,restore_slot,dense_live_from);
+            r.reset(test.ids,test.tokens,test.precision,test.wire,cached,restore_slot,local_live_from);
             r.image_mem.reset();
             r.image=nullptr;
             if(resident&&options->image_rows){
@@ -1308,6 +1311,7 @@ struct Session {
                 CU(cudaMemcpy(r.image,options->image.data(),options->image.size()*2,cudaMemcpyHostToDevice));
             }
         });
+        test.ids.resize(real_size);
         // Compile only the partitions reachable in the current interval.
         // Shrinking the grid does not change split boundaries or cache indices.
         const int max_limit=ranks[0]->cfg.bucket;
@@ -1386,7 +1390,8 @@ struct Session {
         };
         auto checkpoint=[&](int slot,int end){
             sync();
-            each([&](Rank& r){r.transfer(std::max(0,end-d::W),end,false,slot);});
+            int from=fast_prefill?checkpoints.save_start(slot,end,d::W):std::max(0,end-d::W);
+            each([&](Rank& r){r.transfer(from,end,false,slot);});
             checkpoints.note(slot,end);
         };
         // Preserve the live prefix before a short follow-up overwrites it.
@@ -1449,7 +1454,7 @@ struct Session {
         if(mesh.nr>1)cerr<<"prefill complete\n";
         if(retain){
             if(!extended)snapshot(p);
-            previous=test.ids;
+            previous=std::move(test.ids);
             previous_image=std::move(options->image);
         }
         int first=ranks[0]->anchor();
@@ -1560,12 +1565,13 @@ struct Session {
             proceed=emit(a.emitted_ids,a.count);
             ++rounds;if(!(sampling&&serial)&&a.stop_flag)break;
         }
-        if(fast_prefill&&retain&&!extended){
-            // The common prefix is still in both GPU rings beyond this
+        if(fast_prefill&&retain){
+            // Sparse hits restore the same local KV as dense hits. The
+            // common prefix is still in both GPU rings beyond this
             // point. Count even padded and rejected rows as writes. The
             // smaller draft ring bounds both, including after a rollback.
             static_assert(d::W<=t::ring8);
-            dense_live_from=std::max(0,written_end-d::W);
+            local_live_from=std::max(0,written_end-d::W);
         }
         if(extended&&retain&&drafts&&checkpoints.can_reuse_decode(ranks[0]->head.l.ggml!=0,serial)){
             // The final proposal has committed target rows but its draft taps
@@ -1776,6 +1782,11 @@ int main(int argc,char** argv){
         require(!host_embed||(packed_one&&!env("GLIMMER_GPU_EMBED",0)),
                 "--host-embed requires one GPU and packed INT4 in resident mode");
         if(serve){
+#ifdef __linux__
+            // All stdio requests and image payloads go through cin. Do not
+            // pass megabytes of decimal IDs through the C FILE buffer too.
+            std::ios::sync_with_stdio(false);
+#endif
             require(devices==1||devices==2||devices==4,"invalid device count");
             require(capacity>=32&&capacity<=max_text_capacity,"capacity must be in [32,1048576]");
             if(capacity>standard_capacity){
@@ -1855,7 +1866,7 @@ int main(int argc,char** argv){
                     if(!std::cin.read(reinterpret_cast<char*>(options.image.data()),bytes))break;
                 }
                 if(no_draft||(options.temperature>0&&(devices!=1||serial_sampling)))request.mode="serial";
-                session.run(request,&options);
+                session.run(std::move(request),&options);
             }
             return 0;
         }
@@ -1868,7 +1879,7 @@ int main(int argc,char** argv){
                 cerr<<"load "<<now()-load<<" s\n";prev=t.topology;
             }
             if(env("GLIMMER_PP_BENCH",0)){bench_wide(*active->ranks[0]);return 0;}
-            active->run(t);
+            active->run(std::move(t));
         }
         return 0;
     }catch(const std::exception& e){cerr<<"FAIL "<<e.what()<<"\n";return 1;}

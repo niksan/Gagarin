@@ -66,10 +66,12 @@ on the same GGUF backend.
 | `--serial-sampling` | Use single-token sampling when temperature is positive. Greedy requests still use the draft. |
 
 In the Python chat server, `--cache-prompt-ids` keeps one tokenized text
-prefix in memory, up to the context limit. It is off by default. A match
-requires the same rendered prefix up to a complete turn boundary. Images
-and requests with `"prefix_cache": false` clear this entry. This saves CPU
-tokenization time independently of the runner's GPU prefix cache.
+prefix in memory, up to the context limit. It is off by default. Put the
+document and the question in separate messages so changing the question
+can reuse the document. The cache matches the rendered text at complete
+turn boundaries and can retain the final question separately for retries.
+The server also reuses the serialized IDs when sending the request to the
+runner. Images and requests with `"prefix_cache": false` clear the entry.
 
 One RTX 3090 processed 260656 input tokens with IQ3_XXS and no draft in
 11760 MiB of process memory (`--vram-budget 12G`), and with the draft in
@@ -202,6 +204,13 @@ The target processes every new token. During extended prefill the runner skips
 draft projections that will leave the draft window before any snapshot or
 proposal can use them. `draft_skipped` counts those rows. Set
 `GLIMMER_NO_DRAFT_SKIP=1` to compute all draft rows for comparison.
+
+With fast or adaptive prefill, a checkpoint hit restores only local
+rows already overwritten on the GPU. Padding and discarded speculative
+rows count as writes. The checkpoint near the last question keeps
+overlapping rows in place when a short continuation moves it forward.
+These changes reduce host transfers without changing which tokens count
+as hits.
 
 The HTTP check `tests/test_serve_e2e.py` reads the capacity from
 `/health`. For a server started with `--bounded-prefix` at 256K or less,
