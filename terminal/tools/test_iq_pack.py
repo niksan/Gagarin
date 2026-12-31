@@ -58,6 +58,30 @@ class CompatibilityTests(unittest.TestCase):
         got = np.frombuffer(iq_pack.bf16_bytes(values.view(np.uint8), "F32"), dtype=np.uint16)
         np.testing.assert_array_equal(got, [0x3F80, 0x3F82, 0xBF80, 0xBF82])
 
+    def test_compat_reuses_the_unpacked_projection_for_rounding(self):
+        values = np.random.default_rng(42).normal(0, 0.02, (4, 512)).astype(np.float32)
+        for kind in (Q.Q4_0, Q.Q8_0, Q.F16):
+            raw = quants.quantize(values, kind).view(np.uint8).ravel()
+            expected = iq_pack.bf16_bytes(raw, kind.name)
+            with self.subTest(kind=kind), patch.object(quants, "dequantize", wraps=quants.dequantize) as decode:
+                store, data, size, rec = iq_pack.convert("blk.0.hc_attn_up.weight", kind.name, raw, True)
+                self.assertEqual((store, size, data), ("4", len(expected), expected))
+                self.assertEqual(rec["dst_type"], "BF16")
+                self.assertLessEqual(decode.call_count, 1)
+
+    def test_float_projection_bits_match_the_raw_bf16_encoder(self):
+        # Exhaust F16, plus every BF16 boundary and its neighbours in F32.
+        words = np.arange(65536, dtype=np.uint16)
+        lo = np.array([0, 1, 0x7fff, 0x8000, 0x8001, 0xffff], dtype=np.uint32)
+        f32 = ((words.astype(np.uint32)[:, None] << 16) | lo).ravel().view(np.float32)
+        for kind, values in (("F16", words.view(np.float16)), ("F32", f32)):
+            raw = values[np.isfinite(values)].view(np.uint8)
+            with self.subTest(kind=kind):
+                result = iq_pack.convert("blk.0.hc_attn_up.weight", kind, raw, True)
+                self.assertEqual(result[1], iq_pack.bf16_bytes(raw, kind))
+                with self.assertRaisesRegex(ValueError, "non-finite"):
+                    iq_pack.convert("blk.0.hc_attn_up.weight", kind, values.view(np.uint8), True)
+
     def test_nonfinite_conversion_refused(self):
         with self.assertRaisesRegex(ValueError, "non-finite"):
             iq_pack.bf16_bytes(np.array([np.nan], dtype=np.float32).view(np.uint8), "F32")

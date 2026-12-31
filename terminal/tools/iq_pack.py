@@ -122,12 +122,16 @@ def dequantize(raw: np.ndarray, type_name: str) -> np.ndarray:
 def bf16_bytes(raw: np.ndarray, type_name: str) -> bytes:
     from _paths import gguf_lib
     gguf = gguf_lib()
-    Q, quants = gguf.GGMLQuantizationType, gguf.quants
-    values = quants.dequantize(raw, Q[type_name])
+    return _bf16_from_values(gguf.quants.dequantize(raw, gguf.GGMLQuantizationType[type_name]))
+
+
+def _bf16_from_values(values: np.ndarray) -> bytes:
+    from _paths import gguf_lib
+    gguf = gguf_lib()
     if not np.isfinite(values).all():
         raise ValueError("cannot convert non-finite weights to BF16")
     # ggml's round-to-nearest-even conversion, including correct halfway rounding.
-    return quants.quantize(values, Q.BF16).tobytes()
+    return gguf.quants.quantize(values, gguf.GGMLQuantizationType.BF16).tobytes()
 
 
 def f16_values(values: np.ndarray, name: str) -> np.ndarray:
@@ -247,7 +251,8 @@ def convert(name: str, type_name: str, raw: np.ndarray, compat_bf16: bool):
         if not compat_bf16:
             what = "F32 with values that are not BF16" if type_name == "F32" else type_name
             return f"{name} is {what}, but the engine requires BF16; use --compat-bf16 (rounds to nearest-even)"
-        data = bf16_bytes(raw, type_name)
+        # Keep the same float32 array for BF16 rounding and the error report.
+        data = _bf16_from_values(values)
         got = (np.frombuffer(data, dtype="<u2").astype(np.uint32) << 16).view(np.float32)
         rec.update(method="dequantize->bf16 round-to-nearest-even (--compat-bf16)" if type_name not in FLOAT else
                    "%s->bf16 round-to-nearest-even (--compat-bf16)" % type_name.lower())
