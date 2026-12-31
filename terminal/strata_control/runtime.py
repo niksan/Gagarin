@@ -1258,20 +1258,29 @@ class Host:
         except (ValueError, IndexError, TypeError):
             return False
         end = time.monotonic() + wait
-        while True:
+        while (remaining := end - time.monotonic()) > 0:
             try:
-                with socket.create_connection((host, port), timeout=1.0):
+                # Windows can retry a closed loopback connection for about
+                # two seconds before reporting WSAECONNREFUSED.
+                with socket.create_connection((host, port), timeout=min(remaining, 3.0 if WINDOWS else 1.0)):
                     pass
             except TimeoutError:                             # something holds the port but does not answer (a full backlog): it is not let go
                 pass
             except ConnectionRefusedError:
+                if WINDOWS:
+                    # A full listen queue can also refuse a connection. Confirm
+                    # the local port is available before reporting a clean stop.
+                    try:
+                        with socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET) as probe:
+                            probe.bind((host, port))
+                    except OSError:
+                        return False
                 return True
             except OSError:
                 # DNS and permission failures cannot confirm a clean stop.
                 return False
-            if time.monotonic() >= end:
-                return False
-            time.sleep(0.25)
+            time.sleep(min(0.25, max(0.0, end - time.monotonic())))
+        return False
 
     def _close_owner_pipe(self) -> None:
         if self.owner_write_fd is not None:

@@ -181,6 +181,13 @@ class StopR3(unittest.TestCase):
             with self.subTest(error=type(error)), mock.patch.object(socket, "create_connection", side_effect=error):
                 self.assertFalse(self.host(1, 12345)._stop_child()["ok"])
 
+    def test_windows_refusal_on_a_port_still_bound_is_not_a_stop(self):
+        with socket.socket() as held:
+            held.bind(("127.0.0.1", 0))
+            with mock.patch.object(runtime, "WINDOWS", True), \
+                    mock.patch.object(socket, "create_connection", side_effect=ConnectionRefusedError):
+                self.assertFalse(self.host(1, held.getsockname()[1])._port_let_go(3.0))
+
     def test_a_clean_exit_is_unchanged(self):
         out = self.host(0, 1)._stop_child()
         self.assertEqual((out["ok"], out["state"], out["exit_code"]), (True, "stopped", 0))

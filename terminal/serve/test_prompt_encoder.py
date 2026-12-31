@@ -116,6 +116,8 @@ class Served(unittest.TestCase):
 
     def test_shared_prefix_reads_the_prepared_ids_without_replacing_them(self):
         from unittest.mock import patch
+        from serve import frontend
+        self.addCleanup(frontend.use_family, frontend._FAMILY)
         tok = ThinkTokenizer()
         template = ChatTemplate(ROOT / "tests/data/qwen4/chat_template.jinja")
         svc = Service(MockEngine(tok, "ok"), tok, template)
