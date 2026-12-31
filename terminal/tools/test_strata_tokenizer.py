@@ -252,6 +252,52 @@ class Prompts(unittest.TestCase):
         self.assertGreater(enc.last_reused, 0)
 
 
+class Qwen4LineBoundary(unittest.TestCase):
+    def tokenizer(self, special="<|end|>", pre="qwen4", norm=None):
+        tokens = [ST.BYTE_TO_UNICODE[b] for b in range(256)]
+        # Include merges involving line breaks to catch unsafe cuts.
+        merges = []
+        for a, b in ((10, 10), (13, 10), (33, 10), (32, 97)):
+            merges.append(tokens[a] + " " + tokens[b])
+            tokens.append(tokens[a] + tokens[b])
+        return ST.Tokenizer(tokens + [special], merges, [1] * len(tokens) + [3], pre=pre, normalizer=norm)
+
+    def test_plain_tail_and_specials_round_trip_without_mutating_the_source(self):
+        tok = self.tokenizer()
+        for ending in ("", "<|end|>"):
+            for br in ("!\n", "\r\n", "\n\n", "   \n", "\u0301\n"):
+                prefix = "example " * 1200 + br
+                enc = ST.PromptEncoder(tok)
+                old = prefix + "ab " * 200 + "old" + ending
+                self.assertEqual(enc.encode(old), tok.encode(old, parse_special=True))
+                retained = enc.entries[0][2].copy()
+                for tail in ("new", "😀", "<|end|>"):
+                    text = prefix + "ab " * 200 + tail + ending
+                    ids = enc.encode(text, store=False)
+                    self.assertEqual(ids, tok.encode(text, parse_special=True))
+                    self.assertEqual(enc.last_reused, len(prefix))
+                    ids[:] = [-1]
+                    self.assertEqual(enc.entries[0][2], retained)
+                next_ids = enc.encode(old)
+                next_ids[0] = -1
+                self.assertEqual(enc.entries[0][2], retained)
+                # Replacing the next character can extend the line-break piece.
+                new = prefix + "\n" + old[len(prefix):]
+                self.assertEqual(enc.encode(new), tok.encode(new, parse_special=True))
+                self.assertEqual(enc.last_reused, 0)
+
+    def test_marks_exclude_unproven_boundaries(self):
+        prefix = "example " * 1200 + "\n"
+        for tok in (self.tokenizer("\n!", "qwen4"), self.tokenizer(pre="qwen35"),
+                    self.tokenizer(norm="nfc"), self.tokenizer("文", "qwen4")):
+            text = prefix + "abc " * 200
+            self.assertEqual(tok.encode_marked(text, parse_special=True), (tok.encode(text), []))
+        tok = self.tokenizer()
+        for char in (" ", "\t", "文", "😀"):
+            text = prefix + char + "abc " * 200
+            self.assertEqual(tok.encode_marked(text, parse_special=True), (tok.encode(text), []))
+
+
 class Margin(unittest.TestCase):
     """A special literal that is a prefix of a longer one: cutting at the shorter one's end without the look-ahead
     margin would give different ids."""

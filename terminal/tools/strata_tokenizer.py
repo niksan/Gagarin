@@ -266,6 +266,10 @@ class Tokenizer:
         self._bytes_cache: dict[int, bytes] = {}
         # How far a special-token match can look ahead of where it starts (PromptEncoder's margin).
         self.max_special_len = max((len(t) for t in self.special_tokens), default=1)
+        # Reusing a newline boundary needs at least one unchanged character
+        # after it. Exclude vocabularies whose literals could cross the cut.
+        self._qwen4_tail = (pre == "qwen4" and not self.nfc and self.max_special_len > 1
+                            and all("\n" not in t for t in self.special_tokens))
 
     @staticmethod
     def _alt(literals: list[str]):
@@ -436,6 +440,18 @@ class Tokenizer:
             out.extend(got)
         return out
 
+    def _mark_qwen4_tail(self, text, start, end, out, marks):
+        """Keep a single BPE restart point near the last question in a long Qwen4 message."""
+        # QWEN35_PATTERN ends a piece at LF before an ASCII non-space.
+        # Neither the optional prefix of a word nor the punctuation branch
+        # can take this LF together with the following character.
+        cut = text.rfind("\n", start + 4096, end - 512) + 1
+        if cut and text[cut].isascii() and not text[cut].isspace():
+            out.extend(self._encode_plain(text[start:cut]))
+            marks.append((cut, len(out)))
+            return cut
+        return start
+
     def _encode_matching(self, text: str, pat, plain=(), marks: list | None = None) -> list[int]:
         """Encode `text`, emitting any literal `pat` matches as single tokens and BPE-ing the rest.
 
@@ -444,8 +460,8 @@ class Tokenizer:
         normally - which is why a near-miss like `<|im_star` still costs ordinary tokens.  A match that starts
         inside one of the `plain` (start, end) spans is left to the text around it (#537).
 
-        `marks`, when given, receives (end of the match in `text`, ids so far) for every match: the points where
-        the encoding of a longer text with the same beginning can resume (PromptEncoder).
+        `marks`, when given, receives resume points (offset, ids so far) for PromptEncoder.
+        These include the end of each match and a safe line boundary in long Qwen4 spans.
         """
         if pat is None:
             return self._encode_plain(text)
@@ -471,12 +487,16 @@ class Tokenizer:
             elif plain and any(a <= start < b for a, b in plain):
                 continue
             if start > pos:
+                if marks is not None and start - pos >= 8192 and self._qwen4_tail:
+                    pos = self._mark_qwen4_tail(text, pos, start, out, marks)
                 out.extend(self._encode_plain(text[pos:start]))
             out.append(self.special_tokens[m.group(0)])
             pos = m.end()
             if marks is not None:
                 marks.append((pos, len(out)))
         if pos < len(text):
+            if marks is not None and len(text) - pos >= 8192 and self._qwen4_tail:
+                pos = self._mark_qwen4_tail(text, pos, len(text), out, marks)
             out.extend(self._encode_plain(text[pos:]))
         return out
 
@@ -491,7 +511,7 @@ class Tokenizer:
         return self._encode_matching(text, self._special_re if parse_special else self._always_re, plain)
 
     def encode_marked(self, text: str, parse_special: bool = False, plain=()) -> tuple[list[int], list[tuple[int, int]]]:
-        """encode() and its resume points: (end offset in `text`, ids so far) after every special-token match."""
+        """encode() and its resume points (offset in `text`, number of ids so far)."""
         marks: list[tuple[int, int]] = []
         return self._encode_matching(text, self._special_re if parse_special else self._always_re, plain, marks), marks
 
@@ -560,8 +580,9 @@ class PromptEncoder:
 
     A chat client sends the whole conversation every turn, and the rendered prompt of turn n+1 starts with most of
     turn n's.  Running BPE over all of it again costs hundreds of milliseconds at 100K tokens, even when the engine
-    reuses the whole prefix.  So the ids up to a SPECIAL-TOKEN BOUNDARY both prompts share are taken as they were,
-    and only the rest is encoded.
+    reuses the whole prefix.  So the ids up to a shared tokenization boundary are taken as they were,
+    and only the rest is encoded. For long Qwen4 spans, _mark_qwen4_tail also allows a safe newline
+    boundary when both prompts agree on the following character.
 
     WHY THAT IS EXACT.  Encoding splits the text at special-token matches and BPE-encodes each stretch between two
     matches on its own (`_encode_matching`): nothing crosses a match.  Whether a match is taken at position q
@@ -606,7 +627,10 @@ class PromptEncoder:
             c, n = src[3][cut_k], src[4][cut_k]
             rest = tuple((max(x - c, 0), y - c) for x, y in plain if y > c)
             tail, marks = self.tok.encode_marked(text[c:], parse_special=True, plain=rest)
-            ids = src[2][:n] + tail
+            # The slice is already a private list, safe to extend even for
+            # read-only callers. Avoid a second copy of the entire prefix.
+            ids = src[2][:n]
+            ids.extend(tail)
             ends = src[3][:cut_k + 1] + [c + m[0] for m in marks]
             counts = src[4][:cut_k + 1] + [n + m[1] for m in marks]
             self.last_reused = c
@@ -615,9 +639,12 @@ class PromptEncoder:
         # every rendered prompt starts with the template's header, so sharing a special boundary does not make two
         # prompts one conversation: only the entry whose text is mostly reused is replaced
         old = src if src is not None and 2 * src[3][cut_k] > len(src[0]) else None
+        # On a hit, keep the compact copy in the cache. The caller owns the
+        # extended list, whose spare capacity disappears with this request.
+        cached = list(ids) if src is not None else ids
         with self.lock:
-            self.entries = [(text, plain, ids, ends, counts)] + [e for e in self.entries if e is not old][:self.keep - 1]
-        return list(ids)
+            self.entries = [(text, plain, cached, ends, counts)] + [e for e in self.entries if e is not old][:self.keep - 1]
+        return ids if src is not None else list(ids)
 
     def forget(self, ids: list[int]) -> None:
         """The prompt with these ids was refused: it is not kept."""
