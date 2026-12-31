@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import threading
 
@@ -53,14 +54,23 @@ def command(args, env):
     return cmd
 
 
+_ID_CHARS = str.maketrans("", "", "0123456789,")
+
+
 def request(line, capacity):
-    # Reject unsupported keys explicitly rather than silently changing the requested sampling.
-    _, limit, *params, tokens = line.split()
-    ids = list(map(int, tokens.split(",")))
-    budget = min(int(limit), capacity-len(ids)-16)
+    """Translate GEN to the compact IDs-first JSON read by the native runner."""
+    header, tokens = line.rsplit(None, 1)
+    _, limit, *params = header.split()
+    # Control already sends decimal IDs separated by commas. Only splice a
+    # canonical array body. The runner checks each ID against its vocabulary.
+    if (tokens.translate(_ID_CHARS) or tokens.startswith(",") or tokens.endswith(",")
+            or ",," in tokens or re.search(r"(?:^|,)0[0-9]", tokens)):
+        raise ValueError("Invalid Muse token IDs")
+    count = tokens.count(",") + 1
+    budget = min(int(limit), capacity-count-16)
     if budget < 1:
         raise ValueError("Muse needs 16 context positions for draft verification")
-    req = dict(ids=ids, max_tokens=budget, temperature=0, top_p=1.0, top_k=0, min_p=0,
+    req = dict(max_tokens=budget, temperature=0, top_p=1.0, top_k=0, min_p=0,
                stream=True, feedback=True, reuse=True)
     for param in params:
         key, _, val = param.partition("=")
@@ -72,7 +82,8 @@ def request(line, capacity):
             req["reuse"]=val!="0"
         else:
             raise ValueError("Unsupported sm86 request parameter: "+key)
-    return req
+    options = json.dumps(req, separators=(",", ":"), allow_nan=False)
+    return '{"ids":[' + tokens + '],' + options[1:]
 
 
 class Protocol:
@@ -93,8 +104,7 @@ class Protocol:
         for line in text.splitlines():
             if line.startswith("GEN "):
                 self.cancel.clear()
-                req = request(line, self.capacity)
-                self.send(json.dumps(req,separators=(",",":"),allow_nan=False))
+                self.send(request(line, self.capacity))
             elif line=="STOP":
                 self.cancel.set()
             elif line=="QUIT":

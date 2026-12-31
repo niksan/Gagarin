@@ -9,10 +9,10 @@ OutFile "${OUTPUT}"
 RequestExecutionLevel user
 SetCompressor /SOLID zlib
 SetOverwrite on
-VIProductVersion "0.2.46.3"
+VIProductVersion "0.2.46.4"
 VIAddVersionKey "ProductName" "Strata Desktop (niksan)"
 VIAddVersionKey "FileDescription" "Strata Desktop • Muse Glimmer for Windows x64"
-VIAddVersionKey "FileVersion" "0.2.46.3"
+VIAddVersionKey "FileVersion" "0.2.46.4"
 VIAddVersionKey "LegalCopyright" "Strata contributors, MIT"
 !define MUI_ICON "..\..\app\desktop\src-tauri\icons\icon.ico"
 !define MUI_WELCOMEFINISHPAGE_BITMAP "..\..\app\desktop\src-tauri\nsis\sidebar.bmp"
@@ -102,7 +102,7 @@ Section
   CreateShortcut "$SMPROGRAMS\Strata (niksan).lnk" "$INSTDIR\strata-desktop.exe"
   CreateShortcut "$DESKTOP\Strata (niksan).lnk" "$INSTDIR\strata-desktop.exe"
   WriteRegStr HKCU "${KEY}" "DisplayName" "Strata Desktop (niksan)"
-  WriteRegStr HKCU "${KEY}" "DisplayVersion" "0.2.46.3"
+  WriteRegStr HKCU "${KEY}" "DisplayVersion" "0.2.46.4"
   WriteRegStr HKCU "${KEY}" "DisplayIcon" "$INSTDIR\strata-desktop.exe"
   WriteRegStr HKCU "${KEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
   IfFileExists "$INSTDIR.previous\strata-desktop.exe" 0 finish

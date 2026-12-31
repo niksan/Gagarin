@@ -57,7 +57,7 @@ class Selection(unittest.TestCase):
 
 class WireFormat(unittest.TestCase):
     def test_request(self):
-        r = adapter.request("GEN 12 seed=4 temperature=0.5 top_p=0.9 top_k=16 min_p=0.1 cache_prompt=0 2,3,7", 25)
+        r = json.loads(adapter.request("GEN 12 seed=4 temperature=0.5 top_p=0.9 top_k=16 min_p=0.1 cache_prompt=0 2,3,7", 25))
         self.assertEqual(r["ids"], [2, 3, 7])
         self.assertEqual(r["max_tokens"], 6)
         self.assertEqual(r["top_k"], 16)
@@ -67,6 +67,20 @@ class WireFormat(unittest.TestCase):
             adapter.request("GEN 1 1,2", 18)
         with self.assertRaises(ValueError):
             adapter.request("GEN 1 penalty=1 1", 4096)
+
+    def test_long_request_uses_compact_parser(self):
+        ids = "200000,0,17," * 1024 + "200008"
+        line = adapter.request("GEN 2048 seed=19 " + ids, 4096)
+        self.assertTrue(line.startswith('{"ids":[' + ids + '],"max_tokens":'))
+        self.assertEqual(json.loads(line)["ids"], [200000, 0, 17] * 1024 + [200008])
+        self.assertEqual(json.loads(line)["max_tokens"], 4096 - 3073 - 16)
+
+    def test_invalid_wire_data(self):
+        for ids in ("", "1,,2", ",1", "1,", "-1", "1.5", "1,02", "1e2", "٣", '1],"ids":[2'):
+            with self.subTest(ids=ids), self.assertRaises(ValueError):
+                adapter.request("GEN 1 " + ids, 4096)
+        with self.assertRaises(ValueError):
+            adapter.request("GEN 1 temperature=nan 1", 4096)
 
     def session(self, valid=True, adaptive=True, mismatch=False):
         records = [dict(ready=True, capacity=4096), dict(delta=[3, 200001]),

@@ -32,7 +32,7 @@ if ($LASTEXITCODE) {throw 'Protocol or selection test failed'}
 if ($LASTEXITCODE) {throw 'Runner build failed'}
 & $python -B "$PSScriptRoot\stage.py" $stage "$run\cuda"
 if ($LASTEXITCODE) {throw 'Staging failed'}
-$out = Join-Path $build 'Strata-niksan-0.2.46.3-Muse-windows-x64-setup.exe'
+$out = Join-Path $build 'Strata-niksan-0.2.46.4-Muse-windows-x64-setup.exe'
 & "$run\nsis-3.11\Bin\makensis.exe" /V3 /INPUTCHARSET UTF8 "/DSTAGE=$stage" "/DOUTPUT=$out" "$PSScriptRoot\setup.nsi"
 if ($LASTEXITCODE) {throw 'NSIS build failed'}
 Get-FileHash $out
