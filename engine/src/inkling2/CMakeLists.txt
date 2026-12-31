@@ -311,6 +311,8 @@ option(STRATA_INK_BUILD_PREFIX_TESTS "Build the GPU-free shared-prefix protocol 
 if(STRATA_INK_BUILD_PREFIX_TESTS)
   enable_testing()
   find_package(Python3 REQUIRED COMPONENTS Interpreter)
+  add_test(NAME ink_gpu_args COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_CURRENT_SOURCE_DIR}/check_gpu_args.py $<TARGET_FILE:strata-inkling>)
   add_executable(ink_prefix_mock ink_prefix_mock.cpp)
   target_link_libraries(ink_prefix_mock PRIVATE strata_inkling_core)
   add_test(NAME ink_shared_prefix COMMAND ${Python3_EXECUTABLE}

@@ -2,6 +2,7 @@
 // Supports: --version, --info, --export-tokenizer, --selfcheck, --bench (--parallel 1|4|8|32|64), --kld-eval, --serve, and direct CLI generation.
 // MIT License - Copyright (c) 2026 Strata contributors
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -11,6 +12,7 @@
 #include <iterator>
 #include <numeric>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "ink_backend.h"
@@ -30,6 +32,39 @@ using namespace ink2;
 #ifndef INKLING_VERSION
 #define INKLING_VERSION "0.1.74"
 #endif
+
+// Adapted from Tundra 3747d9690, nc_cli_devices.hpp. Never silently
+// turn a malformed device ordinal into GPU 0 or drop duplicate IDs.
+static bool gpu_number(std::string_view text, int& number) {
+    constexpr auto space = " \t\n\r";
+    const auto first = text.find_first_not_of(space);
+    if (first == text.npos || text[first] == '-') return false;
+    const auto end = text.data() + text.find_last_not_of(space) + 1;
+    const auto r = std::from_chars(text.data() + first, end, number);
+    return r.ec == std::errc{} && r.ptr == end;
+}
+
+static bool gpu_selection(BackendOpts& opts, std::string_view name, std::string_view spec) {
+    if (name == "--gpu") return gpu_number(spec, opts.gpu_index);
+    if (name != "--devices" && spec.find(',') == spec.npos) {
+        opts.gpu_ids.clear();
+        return gpu_number(spec, opts.gpus) && opts.gpus > 0;
+    }
+    std::vector<int> ids;
+    for (;;) {
+        const auto comma = spec.find(',');
+        int id = 0;
+        if (!gpu_number(spec.substr(0, comma), id) ||
+            std::find(ids.begin(), ids.end(), id) != ids.end()) return false;
+        ids.push_back(id);
+        if (comma == spec.npos) break;
+        spec.remove_prefix(comma + 1);
+    }
+    opts.gpu_ids.swap(ids);
+    opts.gpu_index = opts.gpu_ids.front();
+    opts.gpus = static_cast<int>(opts.gpu_ids.size());
+    return true;
+}
 
 static int cmd_export_tokenizer(const std::string& file, const std::string& dir) {
     InkModelFile mf;
@@ -1195,32 +1230,10 @@ int main(int argc, char** argv) {
             cfg.bopts.vram_reserve_mib = std::atoi(next().c_str());
         } else if (a == "--cpu-threads") {
             cfg.bopts.cpu_threads = std::atoi(next().c_str());
-        } else if (a == "--gpu") {
-            cfg.bopts.gpu_index = std::atoi(next().c_str());
-        } else if (a == "--gpus" || a == "--devices") {
-            std::string spec = next();
-            if (spec.find(',') != std::string::npos || a == "--devices") {
-                cfg.bopts.gpu_ids.clear();
-                for (size_t pos = 0; pos < spec.size();) {
-                    size_t q = spec.find(',', pos);
-                    if (q == std::string::npos) q = spec.size();
-                    if (q > pos) {
-                        int id = std::atoi(spec.substr(pos, q - pos).c_str());
-                        if (id >= 0 && std::find(cfg.bopts.gpu_ids.begin(), cfg.bopts.gpu_ids.end(), id) == cfg.bopts.gpu_ids.end()) {
-                            cfg.bopts.gpu_ids.push_back(id);
-                        }
-                    }
-                    pos = q + 1;
-                }
-                if (!cfg.bopts.gpu_ids.empty()) {
-                    cfg.bopts.gpu_index = cfg.bopts.gpu_ids[0];
-                    cfg.bopts.gpus = static_cast<int>(cfg.bopts.gpu_ids.size());
-                } else {
-                    cfg.bopts.gpus = 1;
-                }
-            } else {
-                cfg.bopts.gpu_ids.clear();
-                cfg.bopts.gpus = std::max(1, std::atoi(spec.c_str()));
+        } else if (a == "--gpu" || a == "--gpus" || a == "--devices") {
+            if (!gpu_selection(cfg.bopts, a, next())) {
+                fprintf(stderr, "invalid GPU selection for %s\n", a.c_str());
+                return 2;
             }
         } else if (a == "--ep-split") {
             cfg.bopts.ep_split = std::atof(next().c_str());
@@ -1278,27 +1291,10 @@ int main(int argc, char** argv) {
         if (v > 0.0 && v < 1.0) cfg.bopts.ep_split = v;
     }
     if (cfg.bopts.gpus == 1 && cfg.bopts.gpu_ids.empty()) {
-        if (const char* g_env = std::getenv("IK2_GPUS"); g_env && *g_env) {
-            std::string spec(g_env);
-            if (spec.find(',') != std::string::npos) {
-                for (size_t pos = 0; pos < spec.size();) {
-                    size_t q = spec.find(',', pos);
-                    if (q == std::string::npos) q = spec.size();
-                    if (q > pos) {
-                        int id = std::atoi(spec.substr(pos, q - pos).c_str());
-                        if (id >= 0 && std::find(cfg.bopts.gpu_ids.begin(), cfg.bopts.gpu_ids.end(), id) == cfg.bopts.gpu_ids.end()) {
-                            cfg.bopts.gpu_ids.push_back(id);
-                        }
-                    }
-                    pos = q + 1;
-                }
-                if (!cfg.bopts.gpu_ids.empty()) {
-                    cfg.bopts.gpu_index = cfg.bopts.gpu_ids[0];
-                    cfg.bopts.gpus = static_cast<int>(cfg.bopts.gpu_ids.size());
-                }
-            } else {
-                cfg.bopts.gpus = std::max(1, std::atoi(g_env));
-            }
+        if (const char* g_env = std::getenv("IK2_GPUS"); g_env && *g_env &&
+            !gpu_selection(cfg.bopts, "IK2_GPUS", g_env)) {
+            fprintf(stderr, "invalid GPU selection for IK2_GPUS\n");
+            return 2;
         }
     }
 
