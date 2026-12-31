@@ -26,12 +26,17 @@ void dequant_q4k(const uint8_t* src,size_t blocks,uint16_t* dst){
     for(size_t b=0;b<blocks;b++){
         auto x=src+144*b,q=x+4;
         float d=half(x),m=half(x+2);
-        for(int s=0;s<8;s++){
-            int scale=s<4?q[s]&63:(q[s+4]&15)|((q[s-4]>>6)<<4);
-            int low=s<4?q[s+4]&63:(q[s+4]>>4)|((q[s]>>6)<<4);
-            float a=d*scale,c=m*low;
-            for(int j=0;j<32;j++)
-                dst[256*b+32*s+j]=bf16(a*((x[16+32*(s/2)+j]>>(4*(s%2)))&15)-c);
+        for(int s=0;s<8;s+=2){
+            auto scale=[&](int i){return i<4?q[i]&63:(q[i+4]&15)|((q[i-4]>>6)<<4);};
+            auto low=[&](int i){return i<4?q[i+4]&63:(q[i+4]>>4)|((q[i]>>6)<<4);};
+            float a=d*scale(s),c=m*low(s),a1=d*scale(s+1),c1=m*low(s+1);
+            // Low and high nibbles share a single source byte.
+            #pragma omp simd
+            for(int j=0;j<32;j++){
+                unsigned v=x[16+16*s+j];
+                dst[256*b+32*s+j]=bf16(a*(v&15)-c);
+                dst[256*b+32*s+32+j]=bf16(a1*(v>>4)-c1);
+            }
         }
     }
 }

@@ -25,6 +25,21 @@ int main(){
         {29,0x866968fa67a90b29ull},
         {42,0x87430e999d9ebfe4ull},
     };
+    // Every IQ3_S sign byte, every step and lane. Reconstruct the
+    // individual bit planes independently of the lookup table.
+    for(int q=0;q<256;q++){
+        uint8_t src[16*110]{},dst[16*110];
+        for(int i=0;i<32;i++)src[74+i]=uint8_t(q+i);
+        glimmer::gguf::pack_tiles(21,src,110,16,1,nullptr,dst);
+        for(int s=0;s<8;s++)for(int t=0;t<4;t++)for(int j=0;j<8;j++){
+            int index=512+8*t+4*(s/4)+j%4;
+            int bit=2*(s%4)+j/4;
+            if(((dst[index]>>bit)&1)!=((src[74+4*s+t]>>j)&1)){
+                std::fprintf(stderr,"IQ3_S sign plane mismatch\n");
+                return 1;
+            }
+        }
+    }
     constexpr int rows=128,blocks=7;
     int order[rows];
     for(int r=0;r<rows;r++)order[r]=r%64*2+r/64;

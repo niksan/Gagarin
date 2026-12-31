@@ -121,6 +121,11 @@ if(GLIMMER_CUDA)
     target_sources(glimmer_weights PRIVATE glimmer/weights/gguf.cpp glimmer/weights/gguf_tile.cpp ../quant/dequant.cpp)
     target_compile_definitions(glimmer_weights PRIVATE GLIMMER_GGUF)
     target_include_directories(glimmer_weights PRIVATE ../../include)
+    # Compares every BF16 auxiliary tensor with the reference Q4_K decoder.
+    # Run test_gguf_aux with a local DFlash-2 Q4_K file.
+    add_executable(test_gguf_aux EXCLUDE_FROM_ALL tests/test_gguf_aux.cpp)
+    target_include_directories(test_gguf_aux PRIVATE ../../include)
+    target_link_libraries(test_gguf_aux PRIVATE glimmer_weights)
     set(gguf_flags -DGLIMMER_GGUF -I${CMAKE_CURRENT_SOURCE_DIR}/../../include)
     add_custom_command(OUTPUT gguf.o
       COMMAND ${NVCC} ${flags} ${gguf_flags} -O3 --expt-relaxed-constexpr -c ${CMAKE_CURRENT_SOURCE_DIR}/glimmer/kernels/gguf.cu -o gguf.o

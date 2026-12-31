@@ -1,5 +1,6 @@
 #include "gguf_tile.hpp"
 #include <cstring>
+#include <array>
 #include <stdexcept>
 
 namespace glimmer::gguf {
@@ -35,6 +36,14 @@ struct Tile {
         else for(int k=0;k<3;k++)bits(offset+4*k,30,(value>>(2*k))&3);
     }
 };
+// Each IQ3_S sign byte contributes two bits to each of four
+// output bytes. Four successive steps fill one 32-bit sign word.
+constexpr auto sign_pairs=[]{
+    std::array<uint32_t,256> table{};
+    for(int q=0;q<256;q++)for(int j=0;j<8;j++)
+        table[q]|=uint32_t((q>>j)&1)<<(8*(j%4)+j/4);
+    return table;
+}();
 void block(int type,int r,const uint8_t* x,Tile z){
     auto row=[&](int offset,int stride,const uint8_t* src,int bytes){
         std::memcpy(z.p+offset+r*stride,src,bytes);
@@ -84,7 +93,13 @@ void block(int type,int r,const uint8_t* x,Tile z){
                 z.p[lane*16+4*(s/2)+s%2+2*j]=x[2+2*i+j];
                 z.bits(768+lane*2,s+8*j,(x[66+s]>>(2*t+j))&1);
             }
-            each([&](int j){z.plane(512,1,lane,s,j,(x[74+i]>>j)&1);});
+            if(s%4==0){
+                const auto* signs=x+74+i;
+                uint32_t v=sign_pairs[signs[0]]|(sign_pairs[signs[4]]<<2)
+                    |(sign_pairs[signs[8]]<<4)|(sign_pairs[signs[12]]<<6);
+                auto out=z.p+512+lane*8+4*(s/4);
+                for(int j=0;j<4;j++)out[j]=uint8_t(v>>(8*j));
+            }
             break;
         case 19:{
             unsigned h=u16(x+34+2*s);
