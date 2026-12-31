@@ -1,19 +1,21 @@
 # Strata Desktop для Windows x64 с Muse Glimmer 1.5
 
-Сборка 0.2.46.3 для [niksan/Strata, 75f3c0e](https://github.com/niksan/Strata/tree/75f3c0e175d04b7fbe5041fb40f105bc7a9108e2).
-Папка `tools/windows-muse-native` дополняет корень этого форка.
-Исходный код движка берётся из его каталогов `engine/src/glimmer15` и `engine/src/quant`.
+В [сборку 0.2.46.4](https://github.com/niksan/Strata/tree/windows-v0.2.46.4) вошли
+оптимизации Muse из [ветки perf, ad13907](https://github.com/niksan/Strata/tree/ad1390702ebeea4b17e0a05ad90a6c3f1cf838fa).
+Движок собирается из каталогов `engine/src/glimmer15` и `engine/src/quant`.
 Оболочка, интерфейс, Node, Python и Control 0.1.98 берутся из
 [готового релиза Strata 0.2.46](https://github.com/Niko1221/Strata/releases/tag/v0.2.46).
-Скрипт добавляет в этот комплект скомпилированный движок и адаптер для сервера.
-Изменения Linux-версии вне этих исходников автоматически в комплект не попадают.
+Скрипт [stage.py](stage.py) добавляет движок и адаптер, переносит отдельные изменения
+из [сервера](../../terminal/serve/server.py), [Control](../../terminal/strata_control/runtime.py)
+и [менеджера движков](../../app/host/server/control-runtime.mjs).
+Остальные изменения терминала и веб-интерфейса из форка автоматически в EXE не попадают.
 
 ## Установка
 
-[Скачать установщик 0.2.46.3](https://github.com/niksan/Strata/releases/download/windows-v0.2.46.3/Strata-niksan-0.2.46.3-Muse-windows-x64-setup.exe) · [SHA-256](https://github.com/niksan/Strata/releases/download/windows-v0.2.46.3/Strata-niksan-0.2.46.3-Muse-windows-x64-setup.exe.sha256) · [Описание релиза](https://github.com/niksan/Strata/releases/tag/windows-v0.2.46.3)
+[Скачать установщик 0.2.46.4](https://github.com/niksan/Strata/releases/download/windows-v0.2.46.4/Strata-niksan-0.2.46.4-Muse-windows-x64-setup.exe) · [SHA-256](https://github.com/niksan/Strata/releases/download/windows-v0.2.46.4/Strata-niksan-0.2.46.4-Muse-windows-x64-setup.exe.sha256) · [Описание релиза](https://github.com/niksan/Strata/releases/tag/windows-v0.2.46.4)
 
 Закройте Strata, включая значок в области уведомлений, и запустите
-`Strata-niksan-0.2.46.3-Muse-windows-x64-setup.exe`. Пакет без цифровой подписи.
+`Strata-niksan-0.2.46.4-Muse-windows-x64-setup.exe`. Пакет без цифровой подписи.
 Нужны Windows x64, WebView2 и подходящий драйвер. WSL и локальная установка
 CUDA Toolkit для запуска не нужны. Установка в `%LOCALAPPDATA%\Programs\Strata-Niksan`
 обновляет предыдущий пакет niksan для текущей учётной записи.
@@ -30,6 +32,26 @@ CUDA Toolkit для запуска не нужны. Установка в `%LOCA
 - `Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf`
 - `dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf`
 
+## Что изменилось в 0.2.46.4
+
+Движок читает эмбеддинги Q4_K в упакованном виде и при восстановлении контекста
+копирует только вытесненные строки плотного KV-кэша. Адаптер передаёт номера токенов
+без преобразования всей последовательности в список Python и обратно. Сервер повторно
+использует токенизацию закреплённых префиксов, а одновременные запросы списка движков
+теперь используют одно чтение. В Windows исправлена проверка освобождения порта при остановке.
+
+На RTX 3090 с драйвером 610.88 в пяти запросах [benchmark.py](benchmark.py) после
+прогрева префилл составил **2196 токенов/с**, генерация — **381 токен/с**.
+Это один прогон через сервер из EXE с ёмкостью 524288 токенов, входами около
+1000 токенов и лимитом 512 токенов на выходе, включая рассуждения.
+В отдельном диалоге из семи коротких русских сообщений с историей при ёмкости
+131072 токена генерация составила **172 токена/с**. Все ответы завершились сами.
+
+В [проверке префилла](../../engine/src/glimmer15/tests/check_prefill.py) с токенизатором
+из GGUF прошли 76 проверок кэша при ёмкости 128K. При ёмкости 512K во всех 96
+сравнениях с 0.2.46.3 совпали последовательности выходных токенов. Проверялись
+восемь входов при двух температурах, с кэшем и без него, в трёх режимах префилла.
+
 ## Выбор движка
 
 `control/serve/niksan_sm86.py` выбирает `niksan-sm86.exe` для одной RTX 3090
@@ -37,19 +59,19 @@ CUDA Toolkit для запуска не нужны. Установка в `%LOCA
 от 4096 до 524288 токенов, двумя указанными файлами в путях из ASCII-символов
 и KV Auto, Q8_0 или INT8. Параметры движка включают INT8 KV,
 `--draft-pair-scale 0.5`, `--fast-tree-attention` и `--adaptive-prefill`.
-В сборке 0.2.46.3 движок снова выбирает размер блока по длине запроса.
+Начиная со сборки 0.2.46.3 движок выбирает размер блока по длине запроса.
 Для сравнения со стандартным режимом 0.2.46.2 задайте
 `$env:STRATA_NIKSAN_ADAPTIVE = '0'` перед запуском из PowerShell.
 Это оставит движок niksan и отключит дополнение последнего блока.
 
-В сборку вошли два исправления. При частичном попадании в кэш движок
+В версии 0.2.46.3 исправлены две ошибки. При частичном попадании в кэш движок
 из `main` резервирует место для всего последнего блока с дополнением.
 Отдельно в Windows-сборке `compile.py` добавляет фигурные скобки в копию
 `glimmer/kernels/gguf.cu`. Без них nvcc 13.1.115 в ядре `product128<10>`
 пропускал запись `shared.offset` для Q2_K. Такие тензоры есть и в IQ3_S.
 Ошибка меняла генерацию в зависимости от длины запроса и кэша.
 
-На RTX 3090 с драйвером 610.88 и ёмкостью контекста 524288 токенов
+В тесте версии 0.2.46.3 на RTX 3090 с драйвером 610.88 и ёмкостью контекста 524288 токенов
 адаптивный режим обработал шесть длинных запросов без кэша со скоростью
 2141,6 токена/с, стандартный без дополнения — 1994,5 токена/с.
 Это прямое измерение движка на входах длиной 5727–5749 токенов.
@@ -82,8 +104,9 @@ $env:STRATA_NIKSAN_SM86 = '0'
 
 ## Сборка
 
-Распакуйте архив в корень форка так, чтобы файл находился по пути
-`tools/windows-muse-native/build.ps1`. Используйте x64 Developer PowerShell
+Используйте весь [репозиторий версии 0.2.46.4](https://github.com/niksan/Strata/tree/windows-v0.2.46.4).
+Для сборки нужны также файлы из `app`, `terminal`, `engine` и `notices`.
+Откройте x64 Developer PowerShell
 для Visual Studio 2022 с MSVC C++, Windows SDK, CUDA Toolkit 13.x,
 curl.exe и 7-Zip. Проверено с MSVC 14.44, SDK 10.0.26100 и nvcc 13.1.115.
 В PATH должны быть cl.exe, link.exe и nvcc.exe, а CUDA_PATH должен указывать
@@ -104,7 +127,7 @@ curl.exe и 7-Zip. Проверено с MSVC 14.44, SDK 10.0.26100 и nvcc 13.1
 
 ```powershell
 $tools = Resolve-Path .\tools\windows-muse-native
-$exe = Join-Path $tools 'build\Strata-niksan-0.2.46.3-Muse-windows-x64-setup.exe'
+$exe = Join-Path $tools 'build\Strata-niksan-0.2.46.4-Muse-windows-x64-setup.exe'
 $p = Start-Process -FilePath $exe -ArgumentList '/S /EXTRACTONLY' -Wait -PassThru -WindowStyle Hidden
 if ($p.ExitCode) { throw "Extraction failed ($($p.ExitCode))" }
 & "$tools\build\Strata-Extracted\control\python\python.exe" -B "$tools\test_sm86.py" -v

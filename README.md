@@ -2,7 +2,7 @@
 
 [![Strata for Muse Glimmer 1.5 30B on one RTX 3090. Linux with IQ3_S solved 40 of 40 coding tasks at 207.93 tokens/s.](docs/media/muse-3090.svg?v=20261225-20793)](docs/muse-3090/benchmarks.md)
 
-**[Download for Windows x64](https://github.com/niksan/Strata/releases/download/windows-v0.2.46.3/Strata-niksan-0.2.46.3-Muse-windows-x64-setup.exe)** · [Linux](#linux) · [macOS](#macos)
+**[Download for Windows x64](https://github.com/niksan/Strata/releases/download/windows-v0.2.46.4/Strata-niksan-0.2.46.4-Muse-windows-x64-setup.exe)** · [Linux](#linux) · [macOS](#macos)
 
 Run **Muse Glimmer 1.5 30B** locally on one 24 GB RTX 3090. Use Strata Desktop on Windows (up to **512K**) or the command line and API on Linux (up to **1M**).
 
@@ -10,7 +10,7 @@ Run **Muse Glimmer 1.5 30B** locally on one 24 GB RTX 3090. Use Strata Desktop o
 
 ### Windows x64
 
-Install WebView2 and NVIDIA driver 580 or newer. You can skip WSL and the CUDA Toolkit. The Strata Desktop 0.2.46.3 installer is unsigned. [SHA-256](https://github.com/niksan/Strata/releases/download/windows-v0.2.46.3/Strata-niksan-0.2.46.3-Muse-windows-x64-setup.exe.sha256) · [Release notes](https://github.com/niksan/Strata/releases/tag/windows-v0.2.46.3)
+Install WebView2 and NVIDIA driver 580 or newer. You can skip WSL and the CUDA Toolkit. The Strata Desktop 0.2.46.4 installer is unsigned. [SHA-256](https://github.com/niksan/Strata/releases/download/windows-v0.2.46.4/Strata-niksan-0.2.46.4-Muse-windows-x64-setup.exe.sha256) · [Release notes](https://github.com/niksan/Strata/releases/tag/windows-v0.2.46.4)
 
 1. Quit Strata, including the system tray icon, and run the installer.
 2. Select **Meta Muse-Glimmer 1.5 30B → GSQ-RCO IQ3_S → DFlash-2**. Install the Glimmer component and both weight files (about 15 GB). Use an ASCII-only path for the weights.
