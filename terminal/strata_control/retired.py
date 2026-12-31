@@ -96,6 +96,8 @@ def gguf_arch(path: Any) -> str | None:
         for _ in range(min(n_kv, 64)):
             (klen,) = struct.unpack_from("<Q", head, pos)
             pos += 8
+            if klen > len(head) - pos:                # a corrupt uint64 may exceed the offset range of unpack_from
+                return None
             key = head[pos:pos + klen].decode("utf-8", "replace")
             pos += klen
             (vtype,) = struct.unpack_from("<I", head, pos)

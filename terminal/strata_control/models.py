@@ -20,6 +20,7 @@ import os
 import re
 import stat
 import sys
+from functools import cached_property
 from pathlib import Path
 
 from strata_control import custom_models, discovery, strata_manifest
@@ -272,36 +273,55 @@ def _gguf_header(path: Path) -> dict:
             "gguf_version": version}
 
 
-def _candidate_selection(shards: list[Path]) -> dict | None:
-    fingerprint_file = ROOT / "data" / "gguf_fingerprints.json"
-    try:
-        if fingerprint_file.stat().st_size > 128 * 1024:
-            raise ProfileError("model fingerprint catalog exceeds 128 KiB", 5)
-        catalog = json.loads(fingerprint_file.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, ValueError):
-        raise ProfileError("model fingerprint catalog is unavailable", 5) from None
-    names = {item.name for item in shards}
-    for selection in sorted(SUPPORTED_SELECTIONS):
-        row = catalog.get(selection) if isinstance(catalog, dict) else None
-        expected = row.get("files") if isinstance(row, dict) else None
-        if isinstance(expected, list) and expected and names == {Path(name).name for name in expected}:
-            family, model = selection.split("/", 1)
-            expected_experts = row.get("expert_bytes")
-            return {"family": family, "model": model, "basis": "known_shard_names_only",
-                    "expected_expert_types": sorted(expected_experts) if isinstance(expected_experts, dict) else [],
-                    "expected_tensor_count": row.get("tensors") if type(row.get("tensors")) is int else None,
-                    "setup_args_hint": ["--family", family, "--model", model,
-                                        "--gguf-dir", str(shards[0].parent)]}
-    return None
+class _Fingerprints:
+    """Lazy for imports that don't need the table. One instance per preview."""
+
+    @cached_property
+    def catalog(self) -> dict:
+        fingerprint_file = ROOT / "data" / "gguf_fingerprints.json"
+        try:
+            if fingerprint_file.stat().st_size > 128 * 1024:
+                raise ProfileError("model fingerprint catalog exceeds 128 KiB", 5)
+            catalog = json.loads(fingerprint_file.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, ValueError):
+            raise ProfileError("model fingerprint catalog is unavailable", 5) from None
+        return catalog if isinstance(catalog, dict) else {}
+
+    @cached_property
+    def by_names(self) -> dict[frozenset[str], str]:
+        names = {}
+        for selection in sorted(SUPPORTED_SELECTIONS):
+            row = self.catalog.get(selection)
+            expected = row.get("files") if isinstance(row, dict) else None
+            if isinstance(expected, list) and expected:
+                # Match by basename, with the original first-in-sorted-order tie break.
+                keys = frozenset(os.path.basename(name) if name.endswith(".gguf") else Path(name).name for name in expected)
+                names.setdefault(keys, selection)
+        return names
 
 
-def _candidate_by_header(shards: list[Path], tensors: int, payload: int, experts: set[str]) -> dict | None:
+def _candidate_selection(shards: list[Path], fingerprints: _Fingerprints | None = None) -> dict | None:
+    fingerprints = fingerprints or _Fingerprints()
+    selection = fingerprints.by_names.get(frozenset(item.name for item in shards))
+    if selection is None:
+        return None
+    row = fingerprints.catalog[selection]
+    family, model = selection.split("/", 1)
+    expected_experts = row.get("expert_bytes")
+    return {"family": family, "model": model, "basis": "known_shard_names_only",
+            "expected_expert_types": sorted(expected_experts) if isinstance(expected_experts, dict) else [],
+            "expected_tensor_count": row.get("tensors") if type(row.get("tensors")) is int else None,
+            "setup_args_hint": ["--family", family, "--model", model, "--gguf-dir", str(shards[0].parent)]}
+
+
+def _candidate_by_header(shards: list[Path], tensors: int, payload: int, experts: set[str], catalog: dict | None = None) -> dict | None:
     """A file set whose NAME setup does not know (renamed, or downloaded elsewhere) but whose header is exactly a known one: the same tensor
     count, the same payload size and the same expert formats as a row of the fingerprint table."""
-    try:
-        catalog = json.loads((ROOT / "data" / "gguf_fingerprints.json").read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, ValueError):
-        return None
+    if catalog is None:
+        try:
+            catalog = json.loads((ROOT / "data" / "gguf_fingerprints.json").read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, ValueError):
+            return None
     for selection in sorted(SUPPORTED_SELECTIONS):
         row = catalog.get(selection) if isinstance(catalog, dict) else None
         if not isinstance(row, dict) or row.get("tensors") != tensors or row.get("bytes") != payload:
@@ -316,14 +336,14 @@ def _candidate_by_header(shards: list[Path], tensors: int, payload: int, experts
     return None
 
 
-def _qwen36_candidate(shards: list[Path], issues: list[str], notes: list[str]) -> dict | None:
+def _qwen36_candidate(shards: list[Path], issues: list[str], notes: list[str], first_types: dict[str, int] | None) -> dict | None:
     """A qwen35moe file set (#5869): every tensor's type checked against what the Qwen3.6 engine's loader takes (strata_control/q36_types.py);
     any tensor it would refuse makes the set unsupported (the existing words), otherwise family qwen36 at the size setup installs it as.
     An Ornith-1.5-35B file runs on the same engine path, so it is read as family ornith with its own sizes (strata_control/ornith_types.py)."""
     from strata_control import gguf_preflight, q36_types, ornith_types
-    types: dict[str, int] = {}
+    types = first_types if first_types is not None else {}
     try:
-        for item in shards:
+        for item in (shards[1:] if first_types is not None else shards):
             types.update(gguf_preflight.tensor_types(item))
     except ProfileError as exc:
         issues.append(f"{shards[0].name}: {exc}")
@@ -609,17 +629,13 @@ def known_set_by_header(first_shard: Any) -> str | None:
         return None
 
 
-def _candidate_by_layout(shards: list[Path], tensors: int, payload: int, experts: set[str]) -> dict | None:
+def _candidate_by_layout(shards: list[Path], tensors: int, payload: int, experts: set[str], catalog: dict) -> dict | None:
     """A qwen4exp file set that is no build Strata has tested (a fine-tune, a K-quant mix from another maker) but has the layout of one
     (#3651 #3777): the closest row by expert formats, then by size. Strata uses the files as that model and says so; it never refuses a
     working file for not being on the list (recommend, never force)."""
-    try:
-        catalog = json.loads((ROOT / "data" / "gguf_fingerprints.json").read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, ValueError):
-        return None
     best = None
     for selection in sorted(SUPPORTED_SELECTIONS):
-        row = catalog.get(selection) if isinstance(catalog, dict) else None
+        row = catalog.get(selection)
         if not isinstance(row, dict) or row.get("tensors") != tensors or not isinstance(row.get("expert_bytes"), dict):
             continue
         have = set(row["expert_bytes"])
@@ -885,20 +901,20 @@ def _split_groups(shards: list[Path]) -> dict:
     return groups
 
 
-def _known(members: list[Path]) -> dict | None:
+def _known(members: list[Path], fingerprints: _Fingerprints) -> dict | None:
     try:
-        return _candidate_selection(sorted(members, key=lambda item: item.name))
+        return _candidate_selection(members, fingerprints)
     except ProfileError:
         return None
 
 
-def _holds(groups_by_place: list) -> list[dict]:
+def _holds(groups_by_place: list, fingerprints: _Fingerprints) -> list[dict]:
     """What a folder (or several) holds, set by set, for the message that asks the person to point at one."""
     rows = []
     for place, members_by_key in groups_by_place:
         for key in sorted(members_by_key):
             members = sorted(members_by_key[key], key=lambda item: item.name)
-            sel = _known(members)
+            sel = _known(members, fingerprints)
             rows.append({"file": members[0].name, "files": len(members), "folder": str(place),
                          "family": sel["family"] if sel else None, "model": sel["model"] if sel else None})
     return rows
@@ -966,6 +982,7 @@ def plan_import(raw_path: str) -> dict:
     folder_holds: list[dict] = []
     issues: list[str] = []
     missing_shards: list[str] = []
+    fingerprints = _Fingerprints()
     if stat.S_ISDIR(details.st_mode):
         shards, ignored_auxiliary, cut = _list_gguf(path)
         if cut:
@@ -984,7 +1001,7 @@ def plan_import(raw_path: str) -> dict:
             if not scanned:
                 return _plan_import_strata(places[0], is_dir=True)
             usable = [(place, files, readers, members) for place, files, readers in scanned
-                      for _key, members in sorted(_split_groups(files).items(), key=lambda kv: kv[0]) if _known(members)]
+                      for _key, members in sorted(_split_groups(files).items(), key=lambda kv: kv[0]) if _known(members, fingerprints)]
             if len(usable) == 1:
                 place, shards, ignored_auxiliary, members = usable[0]
                 notes.append(f"The model files are in {place}.")
@@ -992,7 +1009,7 @@ def plan_import(raw_path: str) -> dict:
                 place, shards, ignored_auxiliary = scanned[0]
                 if len(usable) > 1 or len(scanned) > 1:
                     issues.append("multiple_model_groups")
-                    folder_holds = _holds([(p, _split_groups(f)) for p, f, _r in scanned])
+                    folder_holds = _holds([(p, _split_groups(f)) for p, f, _r in scanned], fingerprints)
                 else:
                     notes.append(f"The model files are in {place}.")
     elif stat.S_ISREG(details.st_mode) and path.name.lower().endswith(".strata"):
@@ -1029,7 +1046,7 @@ def plan_import(raw_path: str) -> dict:
     shards.sort(key=lambda item: item.name)
     groups = _split_groups(shards)
     if len(groups) != 1 and "multiple_model_groups" not in issues:
-        known_sets = [key for key, members in groups.items() if _known(members)]
+        known_sets = [key for key, members in groups.items() if _known(members, fingerprints)]
         if len(known_sets) == 1:
             # one set in the folder is a model Strata knows: use it and say what else is there
             keep = known_sets[0]
@@ -1040,7 +1057,7 @@ def plan_import(raw_path: str) -> dict:
             groups = {keep: shards}
         else:
             issues.append("multiple_model_groups")
-            folder_holds = _holds([(shards[0].parent, groups)])
+            folder_holds = _holds([(shards[0].parent, groups)], fingerprints)
     if len(groups) == 1 and "multiple_model_groups" not in issues:
         (_, total), members = next(iter(groups.items()))
         found = {int(m.group(2)) for m in (SHARD.fullmatch(item.name) for item in members) if m} or {1}
@@ -1061,10 +1078,11 @@ def plan_import(raw_path: str) -> dict:
     observed_experts: set[str] = set()
     observed_tensor_count = 0
     observed_payload = 0
+    first = gguf_preflight.ImportDetails()
     if files and not issues:
-        for item in shards:
+        for number, item in enumerate(shards):
             try:
-                inspected = inspect_metadata(item)
+                inspected = inspect_metadata(item, import_details=first if number == 0 else None)
             except ProfileError as exc:
                 issues.append(f"{item.name}: {exc}")
                 continue
@@ -1082,7 +1100,7 @@ def plan_import(raw_path: str) -> dict:
     if metadata is not None:
         arch = metadata["architecture"]
         if arch == "qwen35moe" and not issues:
-            q36_candidate = _qwen36_candidate(shards, issues, notes)       # #5869: Qwen3.6-35B-A3B, the files its engine loads
+            q36_candidate = _qwen36_candidate(shards, issues, notes, first.qwen36_types)       # #5869: Qwen3.6-35B-A3B, the files its engine loads
         elif arch in INKLING_ARCHS and not issues:
             inkling_candidate = _inkling_candidate(shards, total_bytes, observed_experts, observed_tensor_count, model_dir, notes)
         elif arch not in ("qwen4exp", "hy_v4_flash"):
@@ -1118,7 +1136,9 @@ def plan_import(raw_path: str) -> dict:
         messages.append(UNSUPPORTED_MODEL_TYPE)
     elif projectors:
         messages.extend(p["plain"] for p in projectors)
-    candidate = q36_candidate or inkling_candidate or (_candidate_selection(shards) if not (metadata and metadata["architecture"] in ("qwen35moe", *INKLING_ARCHS)) else None)
+    candidate = q36_candidate or inkling_candidate
+    if candidate is None and not (metadata and metadata["architecture"] in ("qwen35moe", *INKLING_ARCHS)):
+        candidate = _candidate_selection(shards, fingerprints)
     if metadata is not None and metadata["architecture"] == "hy_v4_flash":
         candidate = None
         if observed_experts and observed_experts <= {"Q4_K", "Q6_K", "Q8_0", "BF16"} and "Q4_K" in observed_experts:
@@ -1144,9 +1164,9 @@ def plan_import(raw_path: str) -> dict:
             candidate["launch_only"] = True
             messages.append(f'Hy4-Flash GGUF runs from the terminal in this release: strata launch --family hy4-flash --model-path "{shards[0]}"')
     if candidate is None and metadata is not None and not issues and metadata["architecture"] == "qwen4exp":
-        candidate = _candidate_by_header(shards, observed_tensor_count, observed_payload, observed_experts)
+        candidate = _candidate_by_header(shards, observed_tensor_count, observed_payload, observed_experts, fingerprints.catalog)
         if candidate is None:
-            candidate = _candidate_by_layout(shards, observed_tensor_count, observed_payload, observed_experts)
+            candidate = _candidate_by_layout(shards, observed_tensor_count, observed_payload, observed_experts, fingerprints.catalog)
             if candidate is not None:
                 messages.append(f"These files are not exactly a build Strata has tested; they have the layout of {candidate['family']} "
                                 f"{candidate['model']}, so Strata uses them as that model. Check a few answers before you rely on them.")
@@ -1163,8 +1183,9 @@ def plan_import(raw_path: str) -> dict:
         official = basis in ("known_shard_names_only", "header_size_and_tensors", "published_file_name") or \
             (basis == "inkling2_gguf" and len(shards) == 1 and _official_inkling_gguf(shards[0].name, total_bytes))
         stem = SHARD.sub(lambda m: m.group(1) + ".gguf", shards[0].name)
+        label = first.name if first.complete else gguf_preflight.general_name(shards[0])
         _custom_candidate_info(candidate, official=official, kind="gguf",
-                               suggestion=gguf_preflight.general_name(shards[0]) or re.sub(r"(?i)\.gguf\Z", "", stem))
+                               suggestion=label or re.sub(r"(?i)\.gguf\Z", "", stem))
     return {"source": str(path), "model_dir": str(model_dir), "scope": "local_gguf_candidate", "files": files,
             "file_count": len(files), "total_bytes": total_bytes, "file_kind": "gguf",
             "custom": bool(candidate and candidate.get("custom")),

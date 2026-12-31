@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import stat
 import struct
+from dataclasses import dataclass
 from pathlib import Path
 
 from strata_control.profiles import ProfileError
@@ -51,7 +52,7 @@ class _Reader:
     def u64(self) -> int:
         return struct.unpack("<Q", self.take(8))[0]
 
-    def string(self, *, capture: bool = False) -> str | None:
+    def string(self, *, capture: bool = False, optional: bool = False) -> str | None:
         size = self.u64()
         if size > MAX_STRING_BYTES:
             raise ProfileError("GGUF metadata string is too large to inspect", 5)
@@ -61,7 +62,31 @@ class _Reader:
         try:
             return self.take(size).decode("utf-8")
         except UnicodeError:
+            if optional:
+                return None
             raise ProfileError("GGUF metadata has invalid UTF-8", 5) from None
+
+    def skip_strings(self, count: int) -> None:
+        """Walk tokenizer lengths in blocks, without reading past the array."""
+        unpack_length = struct.Struct("<Q").unpack_from
+        partial = b""
+        while count:
+            # Even empty strings need eight bytes each. A partial length
+            # from the previous block counts toward this lower bound.
+            available = min(self.size, MAX_HEADER_BYTES) - self.used
+            limit = min(65536, 8 * count, available + len(partial))
+            block = partial + self.take(max(8, limit) - len(partial))
+            offset = 0
+            last = len(block) - 8
+            while offset <= last:
+                size = unpack_length(block, offset)[0]
+                if size > MAX_STRING_BYTES:
+                    raise ProfileError("GGUF metadata string is too large to inspect", 5)
+                offset += 8 + size
+                count -= 1
+            if offset > len(block):
+                self.skip(offset - len(block))
+            partial = block[offset:]
 
     def value(self, kind: int, *, capture: bool = False) -> object:
         if kind == 8:
@@ -71,8 +96,7 @@ class _Reader:
             if count > MAX_ARRAY_ITEMS:
                 raise ProfileError("GGUF metadata array exceeds the inspection limit", 5)
             if element_type == 8:
-                for _ in range(count):
-                    self.string()
+                self.skip_strings(count)
             elif element_type in SCALAR_BYTES:
                 self.skip(count * SCALAR_BYTES[element_type])
             else:
@@ -202,7 +226,16 @@ def _native_inspect(path: Path) -> dict | None:
         return None
 
 
-def inspect_metadata(path: Path) -> dict:
+@dataclass
+class ImportDetails:
+    """Extra first-shard data for one import. Native summaries do not supply it."""
+
+    complete: bool = False
+    name: str | None = None
+    qwen36_types: dict[str, int] | None = None
+
+
+def inspect_metadata(path: Path, *, import_details: ImportDetails | None = None) -> dict:
     """Return only bounded compatibility signals from one regular GGUF v3 shard (a link to one is followed)."""
     native = _native_inspect(path)
     if native is not None:
@@ -224,11 +257,20 @@ def inspect_metadata(path: Path) -> dict:
             if not 0 <= tensors <= MAX_TENSORS or keys > MAX_METADATA_KEYS:
                 raise ProfileError("GGUF tensor or metadata count exceeds the inspection limit", 5)
             found: dict[str, object] = {}
+            name_seen = False
+            label = None
             for _ in range(keys):
                 key = reader.string(capture=True)
                 if key is None or len(key) > 256:
                     raise ProfileError("GGUF metadata key is invalid or too long", 5)
                 value_type = reader.u32()
+                if import_details is not None and key == "general.name" and not name_seen:
+                    # general_name uses only the first value. The label is optional,
+                    # so invalid UTF-8 here does not invalidate a compatible model.
+                    name_seen = True
+                    if value_type == 8:
+                        label = reader.string(capture=True, optional=True)
+                        continue
                 if key in CAPTURE_STRINGS and value_type != 8:
                     raise ProfileError("GGUF architecture or tokenizer model is not a string", 5)
                 value = reader.value(value_type, capture=key in CAPTURE_STRINGS or
@@ -246,6 +288,7 @@ def inspect_metadata(path: Path) -> dict:
                 raise ProfileError("GGUF tensor alignment is invalid", 5)
             tensor_types: dict[str, int] = {}
             expert_types: dict[str, int] = {}
+            by_name = {} if import_details is not None and found.get("general.architecture") == "qwen35moe" else None
             required_payload_bytes = 0
             extents: list[tuple[int, int]] = []
             for _ in range(tensors):
@@ -272,6 +315,8 @@ def inspect_metadata(path: Path) -> dict:
                 required_payload_bytes = max(required_payload_bytes, needed)
                 extents.append((offset, needed))
                 tensor_types[type_name] = tensor_types.get(type_name, 0) + 1
+                if by_name is not None:
+                    by_name[name] = type_id
                 if "_exps" in name or ".experts." in name:
                     expert_types[type_name] = expert_types.get(type_name, 0) + 1
             data_start = (reader.used + alignment - 1) // alignment * alignment
@@ -282,6 +327,10 @@ def inspect_metadata(path: Path) -> dict:
                 raise ProfileError("GGUF tensor payload is shorter than its directory requires", 5)
             if tensors == 1 and details.st_size - (data_start + required_payload_bytes) >= 64:
                 raise ProfileError("single-tensor GGUF shard has unexplained trailing bytes", 5)
+            if import_details is not None:
+                import_details.name = label
+                import_details.qwen36_types = by_name
+                import_details.complete = True
             return {"architecture": found.get("general.architecture"),
                     "projector_type": found.get("clip.projector_type"),
                     "tokenizer_model": found.get("tokenizer.ggml.model"),
