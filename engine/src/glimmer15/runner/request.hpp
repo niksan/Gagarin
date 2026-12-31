@@ -1,10 +1,13 @@
 #pragma once
 #include <cstdint>
+#include <iosfwd>
 #include <random>
 #include <string>
 #include <vector>
 
 namespace glimmer {
+// Both the streaming and final replies use decimal, comma-separated IDs.
+void write_ids(std::ostream& out,const int* ids,size_t count);
 struct Options {
     bool stream=false, feedback=false, reuse=true;
     // Muse Glimmer 1.5 generation_config.json. Explicit zero selects greedy.

@@ -2,9 +2,29 @@
 #include "runner/control.hpp"
 #include <algorithm>
 #include <iostream>
+#include <sstream>
 #include <stdexcept>
 
 int main() try {
+    // Unaligned final chunks, exact buffer boundaries and every token ID.
+    std::vector<int> all_ids;
+    std::ostringstream ref;
+    for(int i=0;i<202048;i++){
+        if(i)ref<<',';
+        ref<<i;
+        all_ids.push_back(i);
+    }
+    std::ostringstream wire;
+    glimmer::write_ids(wire,nullptr,0);
+    if(!wire.str().empty())throw std::runtime_error("empty ID output");
+    glimmer::write_ids(wire,all_ids.data(),all_ids.size());
+    if(wire.str()!=ref.str())throw std::runtime_error("full ID output");
+    for(int n:{1,8,16,1020,1021,1022,1023,1024,1025}){
+        std::ostringstream line,expected;
+        glimmer::write_ids(line,all_ids.data()+100,n);
+        for(int j=0;j<n;j++)expected<<(j?",":"")<<100+j;
+        if(line.str()!=expected.str())throw std::runtime_error("ID output chunk");
+    }
     std::vector<int> ids;
     int tokens=0;
     auto parse=[&](const char* s){return glimmer::parse_request(s,32,202048,ids,tokens);};
@@ -106,6 +126,26 @@ int main() try {
         for(int n=0;n<16;n++)
             if(sample.sample(logits)!=reference.sample(limited))
                 throw std::runtime_error("top-k order");
+    }
+
+    // A block that fails the cutoff at its last lane and a partial tail.
+    for(int k:{1,17,64,256})for(int tail=0;tail<16;tail++){
+        std::vector<float> scores(k+64+tail,-30);
+        for(int i=0;i<k;i++)scores[i]=float(i%7);
+        scores[k+15]=10;
+        scores.back()=11;
+        glimmer::Options fast,ref_sample;
+        fast.top_k=k;
+        ref_sample.top_k=0;
+        auto limited=scores;
+        std::vector<int> order;
+        for(int i=0;i<int(scores.size());i++)order.push_back(i);
+        std::stable_sort(order.begin(),order.end(),[&](int a,int b){return scores[a]>scores[b];});
+        for(int i=k;i<int(order.size());i++)limited[order[i]]=-1e9f;
+        for(int step=0;step<64;step++)
+            if(fast.sample(scores)!=ref_sample.sample(limited))
+                throw std::runtime_error("top-k block and tail");
+        if(fast.rng!=ref_sample.rng)throw std::runtime_error("top-k RNG state");
     }
 
     glimmer::Control v;

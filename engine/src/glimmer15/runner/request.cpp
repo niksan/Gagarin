@@ -3,8 +3,28 @@
 #include <algorithm>
 #include <cmath>
 #include <numeric>
+#include <charconv>
+#include <ostream>
+#if defined(__SSE2__) || defined(_M_X64)
+#include <emmintrin.h>
+#endif
 
 namespace glimmer {
+void write_ids(std::ostream& out,const int* ids,size_t count){
+    // Leave room for a comma, sign and ten digits of a 32-bit ID.
+    char buf[4096];
+    auto p=buf;
+    for(size_t i=0;i<count;i++){
+        if(buf+sizeof(buf)-p<12){
+            out.write(buf,p-buf);
+            p=buf;
+        }
+        if(i)*p++=',';
+        p=std::to_chars(p,buf+sizeof(buf),ids[i]).ptr;
+    }
+    if(p!=buf)out.write(buf,p-buf);
+}
+
 // A long list of IDs dominates request parsing. For the compact form
 // emitted by glimmer_serve, read decimal IDs straight into their final
 // storage. Any other spelling goes through the normal JSON parser.
@@ -103,12 +123,26 @@ int Options::sample(const std::vector<float>& logits){
         // Keep only k indices. Candidates arrive in increasing ID order,
         // so an equal logit never displaces the earlier ID at the cutoff.
         std::make_heap(ids.begin(),ids.end(),better);
-        for(int i=top_k;i<int(logits.size());i++){
-            if(logits[i]<=logits[ids.front()])continue;
+        auto consider=[&](int i){
+            if(logits[i]<=logits[ids.front()])return;
             std::pop_heap(ids.begin(),ids.end(),better);
             ids.back()=i;
             std::push_heap(ids.begin(),ids.end(),better);
+        };
+        int i=top_k;
+#if defined(__SSE2__) || defined(_M_X64)
+        // The cutoff never decreases. A whole block below it cannot
+        // change the heap. Visit remaining candidates in original order.
+        for(;i+16<=int(logits.size());i+=16){
+            const auto* p=logits.data()+i;
+            auto cut=_mm_set1_ps(logits[ids.front()]);
+            auto a=_mm_and_ps(_mm_cmple_ps(_mm_loadu_ps(p),cut),_mm_cmple_ps(_mm_loadu_ps(p+4),cut));
+            auto b=_mm_and_ps(_mm_cmple_ps(_mm_loadu_ps(p+8),cut),_mm_cmple_ps(_mm_loadu_ps(p+12),cut));
+            if(_mm_movemask_ps(_mm_and_ps(a,b))==15)continue;
+            for(int j=0;j<16;j++)consider(i+j);
         }
+#endif
+        for(;i<int(logits.size());i++)consider(i);
         std::sort_heap(ids.begin(),ids.end(),better);
     }else if(top_k && size_t(top_k)<ids.size()){
         std::nth_element(ids.begin(),ids.begin()+top_k,ids.end(),better);

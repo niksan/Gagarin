@@ -1223,7 +1223,9 @@ struct Session {
         int cached=0;
         if(retain&&options->reuse){
             int limit=std::min(previous.size(),test.ids.size()-1);
-            while(cached<limit&&previous[cached]==test.ids[cached]){
+            if(previous_image.empty() && options->image.empty())
+                cached=PrefixIndex::text_common(previous.data(),test.ids.data(),limit);
+            else while(cached<limit&&previous[cached]==test.ids[cached]){
                 int token=test.ids[cached];
                 if(token<0){
                     size_t offset=size_t(-1-token)*H;
@@ -1500,7 +1502,7 @@ struct Session {
         auto emit=[&](const int* data,int count){
             if(!resident||!options->stream)return true;
             cout<<"{\"delta\":[";
-            for(int i=0;i<count;i++)cout<<(i?",":"")<<data[i];
+            write_ids(cout,data,count);
             cout<<"]}"<<std::endl;
             if(!options->feedback)return true;
             string reply;
@@ -1609,7 +1611,7 @@ struct Session {
             <<"\",\"n\":"<<p<<",\"cached_tokens\":"<<cached<<",\"draft_skipped\":"<<draft_skipped<<",\"prefix_bytes\":"<<ranks[0]->history_bytes<<",\"draft_tp\":"<<ranks[0]->dp<<",\"prefill\":"<<batch<<",\"pp_s\":"<<(started-begin)<<",\"setup_s\":"<<(begin-origin)<<",\"wall_s\":"<<(end-origin)<<",\"seconds\":"<<sec
             <<",\"tok_s\":"<<(sec>0?(ids.size()-1)/sec:0)<<",\"rounds\":"<<rounds<<",\"tau\":"<<double(ids.size()-1)/std::max(rounds,1)
             <<",\"ms\":"<<sec*1000/std::max(rounds,1)<<",\"ids\":[";
-        for(size_t i=0;i<ids.size();++i)cout<<(i?",":"")<<ids[i];
+        write_ids(cout,ids.data(),ids.size());
         cout<<"]}"<<std::endl;
     }
 };

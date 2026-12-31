@@ -1,6 +1,7 @@
 #pragma once
 #include <algorithm>
 #include <array>
+#include <cstring>
 #include <stdexcept>
 
 namespace glimmer {
@@ -11,6 +12,16 @@ struct PrefixIndex {
     struct Hit { int count=0, slot=-1; };
     std::array<int,1048576/stride> ends{};
     bool live=false;
+
+    // Scan long runs of equal text IDs in blocks. Image placeholders
+    // need a separate comparison of their embedding rows.
+    static int text_common(const int* previous,const int* ids,int limit){
+        constexpr int block=16;
+        int n=0;
+        while(limit-n>=block && !std::memcmp(previous+n,ids+n,block*sizeof(int)))n+=block;
+        while(n<limit && previous[n]==ids[n])++n;
+        return n;
+    }
 
     // Slot 0 follows short continuations. cut() already dropped any
     // snapshot past the common prefix, so its overlap remains valid.

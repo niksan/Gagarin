@@ -6,6 +6,19 @@
 int main() try {
     using glimmer::PrefixIndex;
     using glimmer::PrefillPlan;
+    // Text-only prefix scanning must stop at the very first mismatch.
+    std::array<int,4098> text{}, edited{};
+    for(int i=0;i<int(text.size());i++)text[i]=edited[i]=i%202048;
+    if(PrefixIndex::text_common(nullptr,nullptr,0))throw std::runtime_error("empty prefix");
+    for(int n:{0,1,15,16,17,31,32,33,1023,1024,4096}){
+        for(int pos=0;pos<=n;pos++){
+            edited[pos+1]^=1;
+            if(PrefixIndex::text_common(text.data()+1,edited.data()+1,n)!=pos)
+                throw std::runtime_error("text prefix mismatch");
+            edited[pos+1]^=1;
+        }
+    }
+
     for(auto text:{"16","64","128","256","512"})
         if(PrefillPlan::parse_width(text)!=std::stoi(text))throw std::runtime_error("valid --ubatch");
     for(auto text:{"","-16","32","0"," 64","64x","128.0","+512","1024","4294967312"})
