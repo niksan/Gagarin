@@ -5,6 +5,7 @@ gate). Every key the server can send is classified here; a new one fails this te
 
 from __future__ import annotations
 
+import ast
 import re
 import unittest
 from pathlib import Path
@@ -22,7 +23,7 @@ REFUSED = {"logprobs", "allowed", "logit_bias"}
 # and hold (the thinking budget's GEN hold=N:ID): the server sends it only to an engine whose READY line says "hold" (a --batch engine: "holdb" too), which is the
 # single-card engine (src/program/generate.cpp prints "READY <ctx> stop hold holdb"); the split engine says "READY <ctx> stop" (sfnx.cpp), so it is never sent it, and
 # the server also refuses it for a split engine by name (Service._run).  Sent to a split engine anyway, parse_gen would end the request with "GEN: unknown key hold".
-OTHER_ENGINES = {"prefill", "hold", "image", "loop_passes", "loop_cd_omega", "loop_cd_thinking"}   # loop_*: the Loop (2 steps) adapter of Qwen4-35B-A3B (Q4-LOOP), sent only to the qwen4exp engine when Loop is on; image: Hy4-Flash only (serve/hy4_kind.py): `image=<path>`, sent only when strata_hy4_images is set, i.e. to the strata-hy4 engine
+OTHER_ENGINES = {"cache_prompt", "ignore_eos", "prefill", "hold", "image", "loop_passes", "loop_cd_omega", "loop_cd_thinking"}   # loop_*: the Loop (2 steps) adapter of Qwen4-35B-A3B (Q4-LOOP), sent only to the qwen4exp engine when Loop is on; image: Hy4-Flash only (serve/hy4_kind.py): `image=<path>`, sent only when strata_hy4_images is set, i.e. to the strata-hy4 engine
 
 
 def server_keys() -> set[str]:
@@ -38,6 +39,15 @@ def server_keys() -> set[str]:
     keys |= set(re.findall(r'" (\w+)=" \+', (ROOT / "serve" / "logit_bias.py").read_text(encoding="utf-8")))
     keys |= set(re.findall(r'keys \+= f" (\w+)=', text))
     keys |= set(re.findall(r'keys0 \+ f" (\w+)=', text))   # generate_batched adds the thinking budget's hold per leg (P2b)
+    # Literal and table-driven GEN keys now live in the sampling encoder.
+    # Inspect the actual string constants, ignoring comments and Python default arguments.
+    from serve.server_parts import sampling
+    tree = ast.parse(Path(sampling.__file__).read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            keys.update(re.findall(r" (\w+)=", node.value))
+    for _, key, _ in (*sampling.PENALTY_FIELDS, *sampling.TUNING_FIELDS):
+        keys.add(key)
     return keys
 
 
@@ -52,8 +62,21 @@ class SplitGenKeys(unittest.TestCase):
         sent = server_keys()
         known = ACCEPTED | DROPPED | REFUSED | OTHER_ENGINES
         self.assertEqual(sorted(sent - known), [], "a GEN key the server sends that nobody classified for the split engine")
-        for must in ("pen_from", "logprobs", "allowed", "temperature", "penalty_last_n", "seed"):
-            self.assertIn(must, sent, f"{must}: the parse of serve/server.py no longer finds it (update this test)")
+        for must in ("pen_from", "logprobs", "allowed", "temperature", "penalty_last_n", "seed",
+                     "penalty_freq", "spec_min_p", "pipe", "pin", "image", "ignore_eos"):
+            self.assertIn(must, sent, f"{must}: the server key scan no longer finds it")
+
+    def test_complete_split_sampling_request_matches_parser(self):
+        from serve.server import StrataEngine
+        request = dict(temperature=0.6, top_p=0.95, top_k=20, min_p=0.01, seed=42,
+                       repetition_penalty=1.1, frequency_penalty=0.1, presence_penalty=0.2,
+                       strata_prefix={"tokens": 7}, strata_checkpoint=False, loop_passes=2,
+                       strata_tune=dict(pcie_frac=0.3, spec_min_p=0.4, prefill_pipe=2048, aux_cpus=True),
+                       experimental_speed_projection=False)
+        line = StrataEngine.sampling_keys(request, split=True)
+        sent = {item.split("=")[0] for item in line.split()}
+        self.assertEqual(sent, ACCEPTED - {"keep", "img_keys"})
+        self.assertLessEqual(sent, parser_keys())
 
     def test_the_loop_keys_are_not_sent_to_a_split_engine_and_are_to_the_others(self):
         from serve import server
