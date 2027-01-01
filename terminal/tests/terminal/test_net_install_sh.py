@@ -99,12 +99,25 @@ class DocumentedLines(unittest.TestCase):
         self.assertEqual(left, [])
 
     def test_the_readme_lines(self):
-        # The fork builds Muse from source. The upstream installers are
-        # documented in the desktop and Terminal guides and their translations.
-        for name in ("README.md", "README.ru.md"):
+        # Gagarin builds each model from source. Check the shared installation
+        # and follow the links to the model-specific setup commands.
+        models = {
+            "qwen4-35b-a3b": ("cmake -S engine -B build/qwen4", "./gagarin qwen4 --config"),
+            "muse-glimmer-1.5-30b": ("cmake -S engine/src/glimmer15", "./gagarin muse --model-dir"),
+            "mistral-5-nano-95b": ("bash tools/nemo/build.sh", "./gagarin nemo --port"),
+        }
+        for language, setup in (("", "setup"), (".ru", "установка")):
+            name = f"README{language}.md"
             text = (ROOT.parent / name).read_text(encoding="utf-8")
-            self.assertIn("git clone https://github.com/niksan/Strata.git Strata-Muse\n"
-                          "cd Strata-Muse\n./muse.sh setup\n./muse.sh download\n./muse.sh serve 64k", text, name)
+            self.assertIn("git clone https://github.com/niksan/Gagarin.git gagarin\n"
+                          "cd gagarin\npython3.12 -m venv .venv\nsource .venv/bin/activate", text, name)
+            for model, (build, start) in models.items():
+                guide = f"docs/models/{model}{language}.md"
+                self.assertIn(f"({guide}#{setup})", text, name)
+                instructions = (ROOT.parent / guide).read_text(encoding="utf-8")
+                self.assertIn(build, instructions, guide)
+                self.assertIn(start, instructions, guide)
+        # The inherited desktop and Terminal guides still use upstream installers.
         docs = ROOT.parent / "docs"
         for path in (docs / "INSTALL.md", docs / "TERMINAL_LAUNCH.md", *docs.glob("lang/README.*.md")):
             text = path.read_text(encoding="utf-8")
