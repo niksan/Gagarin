@@ -25,11 +25,11 @@ def fingerprint(value):
 
 def uncached(result):
     """Require a counter and reject contradictory reports of prefix reuse."""
-    details = result["usage"].get("prompt_tokens_details") or {}
+    usage = result["usage"]
+    details = usage.get("prompt_tokens_details") or {}
     timings = result.get("timings") or {}
-    values = (details.get("cached_tokens"), timings.get("cache_n"),
-              timings.get("cached_tokens"), timings.get("reused"))
-    counts = [n for n in values if n is not None]
+    counts = [source[key] for source in (details, usage, timings)
+              for key in ("cached_tokens", "cache_n", "reused") if source.get(key) is not None]
     return bool(counts) and all(type(n) is int and n == 0 for n in counts)
 
 
@@ -44,6 +44,9 @@ def measurement(result):
     n, out = usage["prompt_tokens"], usage["completion_tokens"]
     if any(type(x) is not int or x <= 0 for x in (n, out)):
         raise ValueError("invalid token counts")
+    total = usage.get("total_tokens", n + out)
+    if type(total) is not int or total != n + out:
+        raise ValueError("total_tokens differs from prompt and completion counts")
     if result["model"] == MODELS["muse"]:
         # The Muse runner starts its generation timer after sampling the first ID.
         timed = out - 1

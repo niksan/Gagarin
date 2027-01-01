@@ -1,9 +1,8 @@
 """One near-window HTTP retrieval probe using the Gagarin benchmark settings."""
 import argparse
-import sys
 import json
-import os
 from pathlib import Path
+import sys
 
 if __package__:
     from . import gagarin_cases as cases
@@ -36,23 +35,13 @@ def check(result, ctx):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--model", choices=cases.MODELS, required=True)
-    parser.add_argument("--muse-tokenizer", type=Path, help="local tokenizer.json for counting Muse reasoning tokens")
+    cases.add_client_options(parser, require_model=True)
     parser.add_argument("--ctx", type=cases.metrics.parse_context, choices=WINDOWS, required=True,
                         help="window capacity in tokens or K units (256k or 512k)")
-    parser.add_argument("--port", type=int, default=8080)
     parser.add_argument("--run", type=Path, help="also save the probe for gagarin_compare.py in a new directory")
-    parser.add_argument("--gpu", type=int, help="sample device-wide memory.used on this nvidia-smi index")
     args = parser.parse_args()
-    if not 1 <= args.port <= 65535:
-        parser.error("port outside 1..65535")
-    if args.gpu is not None and args.gpu < 0:
-        parser.error("--gpu requires a nonnegative device index")
-    tokenizer = cases.muse_tokenizer(parser, args)
-    if args.run:
-        os.umask(0o077)
-        args.run.mkdir(parents=True, exist_ok=False)
-    cases.run(cases.warmup(args.model), args.port)
+    tokenizer = cases.check_client(parser, args)
+    cases.start_run(args)
     prompt = archive(args.model, args.ctx)
     result = cases.run(cases.request(args.model, "window", "archive", prompt), args.port, tokenizer, args.gpu)
     correct, full = check(result, args.ctx)

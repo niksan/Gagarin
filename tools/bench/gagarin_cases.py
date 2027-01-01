@@ -1,6 +1,5 @@
 """Prepare, run or grade the fixed Gagarin suites. See docs/gagarin/test-suites.md."""
 import argparse
-import sys
 from contextlib import closing
 import hashlib
 import http.client
@@ -9,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -84,11 +84,15 @@ def load_cases(names, folder):
     return {name: cases[name] for name in names}
 
 
-def request(model, suite, key, prompt):
+def parameters(model):
     # The server may use the remaining context. The benchmark never caps the
     # completion or the reasoning budget, including during warmup.
-    return dict(model=MODELS[model], messages=prompt, stream=False, prefix_cache=False,
+    return dict(model=MODELS[model], stream=False, prefix_cache=False,
                 reasoning_effort="high", seed=42, **RTX3090[model])
+
+
+def request(model, suite, key, prompt):
+    return dict(messages=prompt, **parameters(model))
 
 
 def warmup(model):
@@ -105,6 +109,13 @@ def reasoning_count(choice, usage, tokenizer):
     return len(tokenizer.encode(text, add_special_tokens=False).ids) if text else None
 
 
+def add_client_options(parser, *, require_model=False):
+    parser.add_argument("--model", choices=MODELS, required=require_model)
+    parser.add_argument("--muse-tokenizer", type=Path, help="local tokenizer.json for counting Muse reasoning tokens")
+    parser.add_argument("--port", type=int, default=8080)
+    parser.add_argument("--gpu", type=int, help="sample device-wide memory.used on this nvidia-smi index")
+
+
 def muse_tokenizer(parser, args):
     if args.muse_tokenizer is None:
         return None
@@ -112,6 +123,20 @@ def muse_tokenizer(parser, args):
         parser.error("--muse-tokenizer requires a live Muse run")
     from tokenizers import Tokenizer
     return Tokenizer.from_file(str(args.muse_tokenizer))
+
+
+def check_client(parser, args):
+    if not args.model or not 1 <= args.port <= 65535:
+        parser.error("a live run requires --model and a port in 1..65535")
+    if args.gpu is not None and args.gpu < 0:
+        parser.error("--gpu requires a nonnegative device index")
+    return muse_tokenizer(parser, args)
+
+
+def start_run(args):
+    if args.run:
+        args.run.mkdir(mode=0o700, parents=True, exist_ok=False)
+    run(warmup(args.model), args.port)
 
 
 def run(body, port, tokenizer=None, gpu=None):
@@ -142,9 +167,13 @@ def prompt_hash(prompt):
     return hashlib.sha256(json.dumps(prompt, ensure_ascii=False).encode()).hexdigest()
 
 
+def private_file(path):
+    return open(path, "x", encoding="utf-8", opener=lambda name, flags: os.open(name, flags, 0o600))
+
+
 def save_result(folder, suite, name, prompt, result):
     record = dict(result, id=name, suite=suite, messages_sha256=prompt_hash(prompt))
-    with (folder / (name + ".json")).open("x", encoding="utf-8") as file:
+    with private_file(folder / (name + ".json")) as file:
         json.dump(record, file, ensure_ascii=False, indent=2)
 
 
@@ -207,40 +236,34 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("suite", choices=CATALOG["suites"])
     parser.add_argument("--data", type=Path, default=DATA)
-    parser.add_argument("--model", choices=MODELS)
-    parser.add_argument("--muse-tokenizer", type=Path, help="local tokenizer.json for counting Muse reasoning tokens")
-    parser.add_argument("--port", type=int, default=8080)
-    parser.add_argument("--gpu", type=int, help="sample device-wide memory.used on this nvidia-smi index")
+    add_client_options(parser)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--export", type=Path, help="write messages to a new JSONL file")
     mode.add_argument("--run", type=Path, help="send to a local server and save responses in a new directory")
     mode.add_argument("--grade", type=Path, help="grade saved answers in bubblewrap and save grades.json")
     args = parser.parse_args()
     names = CATALOG["suites"][args.suite]
-    if args.gpu is not None and (not args.run or args.gpu < 0):
-        parser.error("--gpu requires --run and a nonnegative device index")
+    if args.gpu is not None and not args.run:
+        parser.error("--gpu requires --run")
     if args.muse_tokenizer and not args.run:
         parser.error("--muse-tokenizer requires a live Muse run")
     if not any((args.export, args.run, args.grade)):
         print(" ".join(names))
         return
-    if args.run and (not args.model or not 1 <= args.port <= 65535):
-        parser.error("--run requires --model and a valid port")
-    tokenizer = muse_tokenizer(parser, args)
+    if args.run:
+        tokenizer = check_client(parser, args)
     # All three models have long-context profiles. The running server validates actual tokenized input.
-    os.umask(0o077)
     try:
         cases = load_cases(names, args.data)
     except (OSError, ValueError) as exc:
         parser.error(f"{exc}. See docs/gagarin/test-suites.md")
     if args.export:
-        with args.export.open("x", encoding="utf-8") as out:
+        with private_file(args.export) as out:
             for name, (prompt, _) in cases.items():
                 print(json.dumps({"id": name, "messages": prompt}, ensure_ascii=False), file=out)
         return
     if args.run:
-        args.run.mkdir(parents=True, exist_ok=False)
-        run(warmup(args.model), args.port)
+        start_run(args)
     grades = {}
     for name, (prompt, task) in cases.items():
         if args.run:

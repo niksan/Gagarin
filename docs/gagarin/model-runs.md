@@ -38,6 +38,16 @@ python tools/bench/gagarin_cases.py extended-10 --grade build/results/qwen4-seco
 python tools/bench/gagarin_window.py --model qwen4 --port 8081 --ctx 524288 --run build/results/qwen4-window
 ```
 
+## Reporting a run
+
+Use the [offline report](../../tools/bench/gagarin_report.py) for any model. The JSON shows individual requests and pooled totals. The optional CSV contains only settings and metrics. It keeps the first 20 columns of the published tables and adds model ID, both token rates and GPU measurements.
+
+```bash
+python tools/bench/gagarin_report.py build/results/qwen4-first --ctx 512k --csv build/results/qwen4-first.csv
+```
+
+For repeats, list directories of the same suite in run order. The CSV keeps each suite together, including `extended-10`. Use a new output file each time. Pass the configured window with `--ctx` to label ordinary runs. The archive probe already records it. Missing grades, window size and GPU measurements leave empty CSV cells. Keep the original directories for comparisons.
+
 ## Comparing local builds
 
 Use the same weights, launch settings and suite for both builds. For one pair, run and grade `common-3` on A and B in separate directories. To repeat, measure A1, B1, B2, A2 in that order, restarting the server before each run. Give [the comparison tool](../../tools/bench/gagarin_compare.py) the directories in pairs. For a single pair, use only the first line and remove its trailing backslash.
