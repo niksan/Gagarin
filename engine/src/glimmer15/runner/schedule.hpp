@@ -56,6 +56,42 @@ struct GraphSchedule {
         while(k<need)k+=k/2;
         return std::min(limit,k);
     }
+
+    // A compact KV allocation can cap the grid below the request limit.
+    // The final prompt pass shares the decode grid, including padded rows.
+    int prompt,capacity,compact;
+    bool buckets,grow;
+    int prefill_bucket,decode_bucket;
+
+    int limit() const {return compact?std::min(capacity,compact):capacity;}
+
+    static GraphSchedule make(int prompt,int capacity,int compact,bool buckets,bool grow,
+                              int first_end,int required_end){
+        if(required_end>compact)compact=0;
+        GraphSchedule plan{prompt,capacity,compact,buckets,grow,0,0};
+        const int limit=plan.limit();
+        plan.grow=grow&&limit>8192;
+        plan.prefill_bucket=prefill(first_end,limit,plan.grow);
+        plan.decode_bucket=decode(prompt,required_end,limit,buckets);
+        return plan;
+    }
+
+    bool extend_prefill(int need){
+        if(!grow||need<=prefill_bucket)return false;
+        prefill_bucket=prefill(need,limit(),true);
+        return true;
+    }
+
+    enum class Decode { replay,recapture,expand };
+    Decode extend_decode(int need){
+        if(need<=decode_bucket)return Decode::replay;
+        // Moving the KV slabs invalidates the pointers captured for decode.
+        // The current bucket cannot exceed the compact limit.
+        const bool expand=compact&&need>compact;
+        if(expand)compact=0;
+        decode_bucket=decode(prompt,need,limit(),buckets);
+        return expand?Decode::expand:Decode::recapture;
+    }
 };
 
 }  // namespace glimmer

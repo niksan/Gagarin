@@ -1064,7 +1064,13 @@ struct Rank: t::Linear {
         CU(cudaMemcpyAsync(host,out,sizeof(*out),cudaMemcpyDeviceToHost,stream));
         mark("end");
     }
-    void reset(const vector<int>& ids,int tokens,string precision,string wire_name,
+    // Engine snapshots both the launch grid and the current KV pointers.
+    // Rebuild it on the owning device, outside graph capture.
+    void set_bucket(int bucket){
+        cfg.bucket=bucket;
+        engine=std::make_unique<t::Engine>(cfg,w,*this);
+    }
+    void reset(const vector<int>& ids,int tokens,string precision,string wire_name,int bucket,
                int cached=0,int slot=-1,int resident_from=INT_MAX){
         use();
         if(head.l.ggml)mode=bf16;
@@ -1076,12 +1082,9 @@ struct Rank: t::Linear {
         require(wire_name=="fp32"||wire_name=="bf16","bad wire");
         wire=wire_name=="bf16"?c::Wire::BF16:c::Wire::FP32;
         require(!sim||mode==mixed||head.l.ggml,"simulated TP requires mix");
-        cfg.bucket=allocation;
-        if(!teacher&&env("GLIMMER_BUCKETS",1))
-            cfg.bucket=std::min(allocation,int(ids.size())+tokens+16);
         cfg.wide_a8=mode==mixed&&pp_rows=="a8";
         cfg.no_quant=mode==bf16;cfg.no_row_quant=mode==mixed||mode==bf16;
-        engine=std::make_unique<t::Engine>(cfg,w,*this);
+        set_bucket(bucket);
         d::State init{0,cached,0,tokens-1,0,0};
         CU(cudaMemcpy(state,&init,sizeof(init),cudaMemcpyHostToDevice));
         t::State target{cached,0,0,0};
@@ -1096,6 +1099,15 @@ struct Rank: t::Linear {
     template<class Fn> void capture(std::unique_ptr<Graph>& g,Fn fn){
         use();g=std::make_unique<Graph>();
         CU(g->capture(stream,[&](cudaStream_t){fn();return cudaGetLastError();}));
+    }
+    void capture_decode(int bucket,int tokens,bool serial){
+        set_bucket(bucket);
+        // Prefill already supplies the first token.
+        if(tokens==1)return;
+        clear_trace();
+        profiling=env("GLIMMER_PROFILE",0)>(id?1:0);
+        capture(decode,[&]{round(serial);});
+        profiling=false;
     }
     void sync(){use();CU(cudaStreamSynchronize(stream));}
     int anchor(){
@@ -1162,7 +1174,7 @@ struct Session {
         while(width>128&&width>prompt)width/=2;
         int first=width>128?prompt:0;
         ids.resize(first+(total-first+15)/16*16,200018);
-        each([&](Rank& a){a.reset(ids,test.tokens,test.precision,test.wire);});
+        each([&](Rank& a){a.reset(ids,test.tokens,test.precision,test.wire,a.allocation);});
         std::filesystem::path name=std::filesystem::path(test.path).stem();
         std::string tag=test.precision;
         if(mesh.nr>1)tag+="_"+test.topology+"_"+test.wire;
@@ -1285,7 +1297,7 @@ struct Session {
         const bool skip_offline=!resident&&!serial&&!getenv("GLIMMER_AUDIT")&&!env("GLIMMER_NO_DRAFT_SKIP",0);
         const bool prune=extended&&resident&&drafts&&!serial&&!env("GLIMMER_NO_DRAFT_SKIP",0);
         const auto draft_schedule=DraftSchedule::make(p,cached,batch,d::W,skip_offline,prune,retain,recent);
-        const int early=draft_schedule.early;
+        const bool with_draft=(resident&&drafts)||!serial;
         int draft_skipped=0;
         // The session owns this request. Temporarily append padding in
         // place, then keep the unpadded IDs for reuse without a full copy.
@@ -1293,6 +1305,13 @@ struct Session {
         if(pad||directed)test.ids.resize(real_size+pad+(directed?16:0),200018);
         cerr<<"case "<<test.topology<<" "<<test.mode<<" "<<test.precision<<" "<<test.wire<<" "<<test.path<<" p="<<p<<"\n";
         double origin=now();
+        // All ranks start with the same request limit, including any padding.
+        const bool buckets=env("GLIMMER_BUCKETS",1);
+        const int allocation=ranks[0]->allocation;
+        const int capacity=buckets?std::min(allocation,int(test.ids.size())+test.tokens+16):allocation;
+        const bool grow=graph&&(extended||ranks[0]->head.l.ggml);
+        auto grids=GraphSchedule::make(p,capacity,compact_limit,graph&&!directed&&buckets,grow,
+                                      cached+(chunks?batch:0)+16,required_end);
         each([&](Rank& r){
             r.sample_params={};
             if(sampled_draft){
@@ -1302,8 +1321,8 @@ struct Session {
                                  r.tree?r.tree->depth:nullptr};
             }
             r.collect_logits=sampling||audit;
-            if(compact_limit)r.set_kv_layout(required_end<=compact_limit,cached);
-            r.reset(test.ids,test.tokens,test.precision,test.wire,cached,restore_slot,local_live_from);
+            if(compact_limit)r.set_kv_layout(grids.compact!=0,cached);
+            r.reset(test.ids,test.tokens,test.precision,test.wire,capacity,cached,restore_slot,local_live_from);
             r.image_mem.reset();
             r.image=nullptr;
             if(resident&&options->image_rows){
@@ -1315,45 +1334,19 @@ struct Session {
         test.ids.resize(real_size);
         // Compile only the partitions reachable in the current interval.
         // Shrinking the grid does not change split boundaries or cache indices.
-        const int max_limit=ranks[0]->cfg.bucket;
-        bool short_kv=compact_limit && required_end<=compact_limit;
-        int limit=short_kv?std::min(max_limit,compact_limit):max_limit;
-        auto bucket=[&](int need){
-            return GraphSchedule::decode(p,need,limit,graph&&!directed&&env("GLIMMER_BUCKETS",1));
-        };
-        int live=bucket(required_end);
-        auto capture_decode=[&](Rank& r){
-            r.cfg.bucket=live;
-            r.engine=std::make_unique<t::Engine>(r.cfg,r.w,r);
-            // Prefill already supplies the first token.
-            if(test.tokens==1)return;
-            r.clear_trace();
-            r.profiling=env("GLIMMER_PROFILE",0)>(r.id?1:0);
-            r.capture(r.decode,[&]{r.round(serial);});
-            r.profiling=false;
-        };
-        // Empty splits still cost a CTA each. Follow a long prompt with a
-        // growing grid instead of launching the final one for every chunk.
-        const bool grow=(extended||ranks[0]->head.l.ggml)&&graph&&limit>8192;
-        int reach=GraphSchedule::prefill(cached+(chunks?batch:0)+16,limit,grow);
         auto capture_prompt=[&](Rank& r,int from){
-            r.cfg.bucket=reach;
-            r.engine=std::make_unique<t::Engine>(r.cfg,r.w,r);
-            r.early.reset();r.pre.reset();r.tail.reset();
-            if(from<early)r.capture(r.early,[&]{r.prefill(batch,false,false);});
-            if(from<chunks&&chunks>early)r.capture(r.pre,[&]{r.prefill(batch,false,(resident&&drafts)||!serial);});
-            if(tail)r.capture(r.tail,[&]{r.prefill(16,false,(resident&&drafts)||!serial);});
+            // Fixed grids use the engine and empty graph slots from reset().
+            if(grids.grow){
+                r.set_bucket(grids.prefill_bucket);
+                r.early.reset();r.pre.reset();r.tail.reset();
+            }
+            if(from<draft_schedule.early)r.capture(r.early,[&]{r.prefill(batch,false,false);});
+            if(from<chunks&&chunks>draft_schedule.early)r.capture(r.pre,[&]{r.prefill(batch,false,with_draft);});
+            if(tail)r.capture(r.tail,[&]{r.prefill(16,false,with_draft);});
         };
         each([&](Rank& r){
-            if(grow){
-                capture_prompt(r,0);
-                if(graph)capture_decode(r);
-                return;
-            }
-            if(early)r.capture(r.early,[&]{r.prefill(batch,false,false);});
-            if(chunks>early)r.capture(r.pre,[&]{r.prefill(batch,false,(resident&&drafts)||!serial);});
-            if(tail)r.capture(r.tail,[&]{r.prefill(16,false,(resident&&drafts)||!serial);});
-            if(graph)capture_decode(r);
+            capture_prompt(r,0);
+            if(graph)r.capture_decode(grids.decode_bucket,test.tokens,serial);
         });
         std::ofstream trace;
         if(const char* path=getenv("GLIMMER_AUDIT")){
@@ -1391,8 +1384,7 @@ struct Session {
         for(int i=0;i<bulk+tail;i++){
             const int width=i<chunks?batch:i<bulk?256:16;
             int need=processed+width;
-            if(grow&&need>reach){
-                reach=GraphSchedule::prefill(need,limit,grow);
+            if(grids.extend_prefill(need)){
                 sync();
                 each([&](Rank& r){capture_prompt(r,i);});
             }
@@ -1423,13 +1415,10 @@ struct Session {
             }
         }
         sync();
-        if(grow)each([&](Rank& r){
-            r.cfg.bucket=live;
-            r.engine=std::make_unique<t::Engine>(r.cfg,r.w,r);
-        });
+        if(grids.grow)each([&](Rank& r){r.set_bucket(grids.decode_bucket);});
         each([&](Rank& r){
             r.profiling=!r.id&&env("GLIMMER_PP_PROFILE",0);
-            r.mark("verify");r.prefill(last+pad,true,(resident&&drafts)||!serial,pad,wide_tail!=0);
+            r.mark("verify");r.prefill(last+pad,true,with_draft,pad,wide_tail!=0);
             // Short tails normally enter the draft ring only in the next
             // proposal. Materialize them even for a one-token response.
             if(resident&&drafts&&last+pad<=16)
@@ -1513,18 +1502,18 @@ struct Session {
                                    draws.data(),draws.size()*sizeof(double),cudaMemcpyHostToDevice,r.stream));
                 draws_ready+=sampling::page;
             }
-            int need=p+int(ids.size())-1+(serial?1:16);
+            const int committed=p+int(ids.size())-1;
+            const int need=committed+(serial?1:16);
             written_end=std::max(written_end,need);
-            if(short_kv && need>compact_limit){
+            const auto action=grids.extend_decode(need);
+            if(action==GraphSchedule::Decode::expand){
                 // Tree verification may touch all 16 candidate rows. Move
                 // the entire initialized prefix before recapturing the graph.
-                each([&](Rank& r){r.set_kv_layout(false,p+int(ids.size())-1);});
-                short_kv=false;limit=max_limit;
+                each([&](Rank& r){r.set_kv_layout(false,committed);});
             }
-            if(need>live){
-                live=bucket(need);
-                require(live>=need,"decode capacity");
-                each(capture_decode);
+            if(action!=GraphSchedule::Decode::replay){
+                require(grids.decode_bucket>=need,"decode capacity");
+                each([&](Rank& r){r.capture_decode(grids.decode_bucket,test.tokens,serial);});
             }
             each([&](Rank& r){if(graph)CU(r.decode->replay(r.stream));else r.round(false);});
             sync();

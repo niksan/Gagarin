@@ -9,7 +9,57 @@ static void check(bool ok,const char* message){
     if(!ok)throw std::runtime_error(message);
 }
 
+static void check_graph_transitions(){
+    using Decode=GraphSchedule::Decode;
+    // At 129 cached rows, a 256-row block and a padded 65-row tail need
+    // one more row than the 512-position decode graph can address.
+    const auto tail=PrefillTail::make(450,65,256,true,0);
+    auto padded=GraphSchedule::make(450,131072,0,true,true,129+256+16,tail.required_end);
+    check(padded.decode_bucket==1024&&padded.extend_decode(1024)==Decode::replay,"padded decode bucket");
+    check(padded.extend_decode(1025)==Decode::recapture&&padded.decode_bucket==2048,"next decode bucket");
+
+    auto long_prompt=GraphSchedule::make(65536,131072,0,true,true,8193,65552);
+    check(long_prompt.grow&&long_prompt.prefill_bucket==12288,"start from cached prefix");
+    check(!long_prompt.extend_prefill(12288)&&long_prompt.extend_prefill(12289)&&
+          long_prompt.prefill_bucket==18432&&long_prompt.decode_bucket==81936,"independent prefill grid");
+
+    for(bool buckets:{false,true}){
+        // The first speculative round fits exactly. One accepted row
+        // moves the next sixteen-row verification across the KV boundary.
+        auto compact=GraphSchedule::make(8176,262144,8192,buckets,true,528,8192);
+        check(!compact.grow&&!compact.extend_prefill(8192)&&compact.decode_bucket==8192,"fixed compact grid");
+        check(compact.extend_decode(8192)==Decode::replay,"exact compact boundary");
+        check(compact.extend_decode(8193)==Decode::expand&&compact.compact==0&&
+              compact.decode_bucket==(buckets?24576:262144),"KV expansion and recapture");
+        check(compact.extend_decode(8209)==Decode::replay,"KV expanded twice");
+        auto expanded=GraphSchedule::make(8177,262144,8192,buckets,true,528,8193);
+        check(!expanded.compact&&expanded.grow&&expanded.extend_decode(8193)==Decode::replay,
+              "first verification already exceeds compact KV");
+    }
+
+    // Replay the pre-refactor grid rules, including a request shorter than
+    // the compact limit and a serial verifier advancing one row per round.
+    for(int capacity:{4096,65536})for(int compact:{0,8192,16384})
+    for(bool buckets:{false,true})for(bool grow:{false,true}){
+        const int prompt=300;
+        auto schedule=GraphSchedule::make(prompt,capacity,compact,buckets,grow,272,prompt+16);
+        int limit=compact?std::min(capacity,compact):capacity;
+        int live=GraphSchedule::decode(prompt,prompt+16,limit,buckets);
+        check(schedule.grow==(grow&&limit>8192)&&schedule.decode_bucket==live,"initial graph state");
+        for(int need=prompt+1;need<=capacity;++need){
+            const bool expand=compact&&need>compact&&limit!=capacity;
+            if(expand)limit=capacity;
+            const bool recapture=need>live;
+            if(recapture)live=GraphSchedule::decode(prompt,need,limit,buckets);
+            const auto action=schedule.extend_decode(need);
+            check((action==Decode::expand)==expand&&(action!=Decode::replay)==recapture&&
+                  schedule.decode_bucket==live&&schedule.decode_bucket>=need,"decode grid differs from reference");
+        }
+    }
+}
+
 int main(){
+    check_graph_transitions();
     check(PrefillTail::can_pad(1985,65,2048)&&!PrefillTail::can_pad(1986,65,2048),"draft ring wrap");
     check(!PrefillTail::can_pad(64,64,2048)&&!PrefillTail::can_pad(128,128,2048),"padding bounds");
     const auto padded=PrefillTail::make(1985,65,256,true,0);
