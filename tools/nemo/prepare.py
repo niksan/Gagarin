@@ -1,0 +1,76 @@
+"""Verify the text model and create Gagarin's local NCX profile."""
+from pathlib import Path
+import argparse
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[2]
+BUILD = ROOT / "build/nemo"
+TERMINAL = BUILD / "source/terminal"
+MODEL = "NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_XXS.gguf"
+DRAFT = "NemoChonk-Nano-95B-A7B-DMTP5.strata"
+
+
+def verify(folder, manifest):
+    for name, size, expected in manifest:
+        path = folder / name
+        if not path.is_file() or path.stat().st_size != size:
+            raise ValueError(f"Missing or incomplete file: {path} (expected {size} bytes)")
+        print("Checking", name, flush=True)
+        with path.open("rb") as stream:
+            if hashlib.file_digest(stream, "sha256").hexdigest() != expected:
+                raise ValueError(f"SHA-256 mismatch: {path}")
+
+
+def profile(folder):
+    return {
+        "model_name": "nemochonk-gsq-rco-iq2_xxs",
+        "arch": "nemochonk", "family": "nemochonk",
+        "exe": str(BUILD / "ncx"), "cwd": str(TERMINAL),
+        "tokenizer": str(BUILD / "tokenizer"), "log": str(BUILD / "server.log"),
+        "host": "127.0.0.1", "port": 8080,
+        "args": ["--model", str(folder / MODEL), "--ctx", "32768", "--kv", "bf16",
+                 "--conversation-cache-mib", "0"],
+        "nemochonk_dmtp5": str(folder / DRAFT),
+        "reasoning_effort": "high",
+        "sampling": {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005},
+        "user_args": ["--ram-gib", "14", "--vram-reserve-mib", "768"],
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--model-dir", type=Path, default=ROOT / "models/nemo")
+    args = parser.parse_args()
+    folder = args.model_dir.expanduser().resolve()
+    if not (BUILD / "ncx").is_file() or not (TERMINAL / "serve/server.py").is_file():
+        parser.error("Build NCX first with bash tools/nemo/build.sh")
+    try:
+        verify(folder, json.loads(Path(__file__).with_name("files.json").read_text()))
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
+    # The server reads a different tokenizer layout. Leave the downloads intact.
+    dest = BUILD / "tokenizer"
+    if dest.resolve() == (folder / "tokenizer").resolve():
+        parser.error("Use separate directories for downloaded and generated tokenizers")
+    with tempfile.TemporaryDirectory(dir=BUILD) as staging:
+        subprocess.run([sys.executable, "-B", TERMINAL / "tools/nemochonk_tokenizer.py",
+                        "--dir", folder / "tokenizer", "--out", staging], check=True,
+                       env={**os.environ, "PYTHONPATH": str(TERMINAL)})
+        dest.mkdir(exist_ok=True)
+        for file in Path(staging).iterdir():
+            file.replace(dest / file.name)
+    dst = BUILD / "runner.json"
+    with tempfile.NamedTemporaryFile(mode="w", dir=BUILD, delete=False) as out:
+        json.dump(profile(folder), out, indent=2)
+        out.write("\n")
+    os.replace(out.name, dst)
+    print("Ready. Start with ./gagarin nemo")
+
+
+if __name__ == "__main__":
+    main()

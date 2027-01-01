@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Start a local Gagarin API using the project's own code and model profile."""
+"""Start a local Gagarin API using the selected engine and model profile."""
 import argparse
 import os
 from pathlib import Path
@@ -7,6 +7,8 @@ import shlex
 import sys
 
 ROOT = Path(__file__).resolve().parent
+NEMO = ROOT / "build/nemo"
+NEMO_SERVER = NEMO / "source/terminal/serve/server.py"
 DATA = Path(os.environ.get("GAGARIN_DATA", Path.home() / ".local/share/gagarin"))
 CONFIG = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "gagarin"
 
@@ -24,6 +26,10 @@ def command(args, extra):
                "--reasoning-effort", "high", "--temperature", "1.0", "--top-k", "64", "--top-p", "0.95",
                "--gguf", target, "--draft-gguf", draft, "--kv-type", "int8", "--draft-pair-scale", "0.5",
                "--fast-tree-attention", "--adaptive-prefill", "--vision-device", "cpu"]
+    elif args.model == "nemo":
+        config = args.config or NEMO / "runner.json"
+        cmd = [python, "-Bu", NEMO_SERVER,
+               "--engine", "strata", "--config", config]
     else:
         config = args.config or CONFIG / "qwen4.json"
         cmd = [python, "-Bu", ROOT / "terminal/serve/server.py", "--engine", "strata", "--config", config]
@@ -32,16 +38,16 @@ def command(args, extra):
 
 def main():
     parser = argparse.ArgumentParser(prog="gagarin", description=__doc__)
-    parser.add_argument("model", choices=("muse", "qwen4"))
+    parser.add_argument("model", choices=("muse", "qwen4", "nemo"))
     parser.add_argument("--dry-run", action="store_true", help="show the command without loading weights")
     parser.add_argument("--model-dir", type=Path, help="directory with the Muse GGUFs and packed-int4/")
-    parser.add_argument("--config", type=Path, help="local Qwen4 engine JSON profile")
+    parser.add_argument("--config", type=Path, help="local Qwen4 or NemoChonk JSON profile")
     parser.add_argument("--port", type=int, default=8080)
     args, extra = parser.parse_known_args()
     if not 1 <= args.port <= 65535:
         parser.error("port outside 1..65535")
-    if args.config and args.model != "qwen4":
-        parser.error("--config applies to qwen4")
+    if args.config and args.model == "muse":
+        parser.error("--config applies to qwen4 and nemo")
     if args.model_dir and args.model != "muse":
         parser.error("--model-dir applies to muse")
     cmd = command(args, extra)
@@ -54,6 +60,11 @@ def main():
         os.environ.setdefault("OMP_NUM_THREADS", "8")
         os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
         os.environ.setdefault("GLIMMER_CHUNK", "1024")
+    if args.model == "nemo":
+        if not NEMO_SERVER.is_file() or not (args.config or NEMO / "runner.json").is_file():
+            parser.error("run bash tools/nemo/build.sh and python tools/nemo/prepare.py first")
+        os.environ.setdefault("OMP_NUM_THREADS", "4")
+        os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
     print(f"Gagarin · {args.model} · http://127.0.0.1:{args.port}/v1", flush=True)
     os.execv(cmd[0], cmd)
 

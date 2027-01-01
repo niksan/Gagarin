@@ -14,7 +14,7 @@
 </p>
 <p align="center"><a href="README.md">English</a> · <b>Русский</b></p>
 
-**Запускайте Muse Glimmer 1.5 30B или Qwen4-35B-A3B локально на видеокарте с 24 ГБ памяти.** Gagarin работает с весами GGUF, поддерживает DFlash-2 и предоставляет совместимый с OpenAI API для чата. Профили по умолчанию запускаются командами `./gagarin muse` и `./gagarin qwen4`.
+**Запускайте Qwen4, Muse Glimmer 1.5 и Mistral 5 NemoChonk Nano на одной RTX 3090.** Gagarin предоставляет локальный OpenAI-совместимый API. После подготовки модели запустите `./gagarin qwen4`, `./gagarin muse` или `./gagarin nemo`.
 
 ## О проекте
 
@@ -105,9 +105,34 @@ hf download meta-models/Muse-Glimmer-1.5-30B-INT4 \
 
 </details>
 
+<details><summary><img src="docs/media/models/mistral.svg" width="22" alt="" align="middle"> &nbsp;<b>Mistral 5 NemoChonk Nano 95B-A7B</b></summary>
+
+[Mistral AI](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) · [ISTA-DASLab · IQ2_XXS](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF) · [Strata · DMTP-5](https://huggingface.co/strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata)
+
+Экспериментальный текстовый профиль 95B-A7B с окном 32 768 токенов. Для сборки нужны CMake 3.24+, Ninja и CUDA. Скрипт собирает [NCX и соответствующий сервер Strata](https://github.com/Niko1221/Strata/tree/0ad1f3d24c201765f14a0946cff9b4547b2c0daf/engine/src/nemochonk) в отдельном каталоге. Веса, драфтер и токенизатор занимают около 27,3 ГиБ. На 24 ГиБ VRAM часть экспертов остаётся в оперативной памяти.
+
+```bash
+bash tools/nemo/build.sh
+hf download ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF \
+  --revision e91443894077fb5c48c426c242fe05e277bf9137 \
+  NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_XXS.gguf LICENSE.md --local-dir models/nemo
+hf download strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata \
+  --revision d3b310494081437ae27c6617e733d733ce43a098 \
+  NemoChonk-Nano-95B-A7B-DMTP5.strata tokenizer/chat_template.jinja \
+  tokenizer/tekken.json tokenizer/tokenizer.json tokenizer/params.json \
+  tokenizer/config.json tokenizer/generation_config.json \
+  tokenizer/preprocessor_config.json tokenizer/tokenizer_config.json --local-dir models/nemo
+python tools/nemo/prepare.py --model-dir models/nemo
+./gagarin nemo --port 8082
+```
+
+Если файлы уже скачаны, пропустите обе команды `hf download` и передайте их общий каталог через `--model-dir` при подготовке. Скрипт проверяет SHA-256 и сохраняет профиль в `build/nemo/runner.json`. Для своего профиля используйте `./gagarin nemo --config /путь/к/профилю.json`.
+
+</details>
+
 ## API
 
-Для Muse используйте `http://127.0.0.1:8080/v1` и имя `muse-glimmer`. В примере Qwen4 порт — `8081`, имя модели — `qwen4-35b-a3b`. Текущую модель можно проверить запросом `GET /v1/models`.
+Для Muse используйте `http://127.0.0.1:8080/v1` и имя `muse-glimmer`. В примере Qwen4 порт — `8081`, имя модели — `qwen4-35b-a3b`. В примере для NemoChonk используются порт `8082` и имя `nemochonk-gsq-rco-iq2_xxs`. Текущую модель можно проверить запросом `GET /v1/models`.
 
 ```bash
 curl -sS http://127.0.0.1:8080/v1/chat/completions \
