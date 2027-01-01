@@ -131,16 +131,15 @@
 #include "strata/program/adapt_decay.hpp"
 #include "strata/program/batch_read.hpp"
 #include "strata/program/logits_selection.hpp"
+#include "strata/program/verify_window.hpp"
 #include "strata/program/conv_cache.hpp"
 #include "strata/program/split_rules.hpp"
 #include "strata/program/stage_reserve.hpp"
 #include "strata/program/split_walk.hpp"
 #include "strata/program/gpu_report.hpp"
 #include "strata/prefill/loan_rules.hpp"
-#if defined(STRATA_PREFILL_FUSED) && !defined(STRATA_PREFILL_MMQ)
 #include "strata/prefill/equal_cut_rule.hpp"
 #include "strata/prefill/fit_out_rule.hpp"
-#endif
 #include "strata/prefill/share_rules.hpp"
 #include "strata/platform/host_limits.hpp"
 #include "strata/program/split_ring.hpp"
@@ -7600,8 +7599,7 @@ int main(int argc, char** argv) {
             };
             auto fit_one = [&](int i, int64_t c, bool cap) -> bool {   // mirrors fits_one (5820-5824)
                 const int64_t k = slots_est_of(i, chunk_bytes(parts[i].lb, c));
-                if (k <= 0 || k + g_lend_keep > parts[i].cnt) return false;
-                return !(cap && k * 100 > kAutoLendPct * parts[i].cnt);
+                return strata::prefill::fit_out::loan_fits(k, parts[i].cnt, g_lend_keep, kAutoLendPct, cap);
             };
             auto all_fit = [&](int64_t c, bool cap) -> bool {
                 for (int i = 0; i < ns; ++i) if (!fit_one(i, c, cap)) return false;
@@ -7612,12 +7610,7 @@ int main(int argc, char** argv) {
             // the bisection returns 0 and the loan is off - the host then has to afford its own buffers.
             int64_t chunk = 0;
             if (o.prefill_auto) {
-                int64_t lo = 1, hi = 8192 / 256, best = 0;
-                while (lo <= hi) {
-                    const int64_t mid = lo + (hi - lo) / 2;
-                    if (all_fit(mid * 256, true)) { best = mid * 256; lo = mid + 1; } else hi = mid - 1;
-                }
-                chunk = best;
+                chunk = strata::prefill::fit_out::biggest_chunk(8192, [&](int64_t c) { return all_fit(c, true); });
             } else {
                 for (int64_t c = o.prefill_chunk; c >= 256; c /= 2) if (all_fit(c, false)) { chunk = c; break; }
             }
@@ -7643,7 +7636,7 @@ int main(int argc, char** argv) {
             for (int i = 0; i < ns; ++i) {
                 const uint64_t cn = chunk_bytes(parts[i].lb, chunk);
                 const int64_t k = slots_est_of(i, cn);
-                const bool lends = k > 0 && k + g_lend_keep <= parts[i].cnt && k * 100 <= kAutoLendPct * parts[i].cnt;
+                const bool lends = strata::prefill::fit_out::loan_fits(k, parts[i].cnt, g_lend_keep, kAutoLendPct, true);
                 if (lends) continue;
                 if (room_mib(i) >= (int64_t) (cn >> 20) + 1536) continue;   // affords its own buffers
                 return false;
@@ -11804,15 +11797,9 @@ int main(int argc, char** argv) {
     }
     // bytes -> slots for CUDA0's cache: exact when it knows its per-slot offsets (a native pack's blobs differ
     // per layer), otherwise max_blob each.
-    auto slots_from_bytes = [&](uint64_t need) -> int64_t {
-        const int64_t blob = (int64_t) strata::kernels::cpu::expert_layout().max_blob;
-        int64_t k = (int64_t) ((need + (uint64_t) blob - 1) / (uint64_t) blob);
-        if (xcache.slot_offsets() != nullptr) {   // sized slots: take slots from the end until they hold `need`
-            k = 0;
-            while (k < xcache.slots() &&
-                   (uint64_t) (xcache.bytes() - (int64_t) xcache.slot_offsets()[xcache.slots() - k]) < need) ++k;
-        }
-        return k;
+    auto cache_slots_for = [&](const strata::core::ExpertCache& xc, uint64_t need) -> int64_t {
+        return strata::program::split_lend_slots(xc.slots(), xc.bytes(), xc.slot_offsets(),
+                                                 (uint64_t) strata::kernels::cpu::expert_layout().max_blob, need);
     };
     // ...and its inverse, for the ring's room: the bytes the cache's last `k` slots hold.  k can arrive <= 0: the
     // caller's lend budget is `min(slots - 128, pct * slots / 100)` and goes negative on a cache smaller than 128
@@ -11824,16 +11811,7 @@ int main(int argc, char** argv) {
         return (uint64_t) k * (uint64_t) strata::kernels::cpu::expert_layout().max_blob;
     };
     auto lend_slots = [&](int64_t c) -> int64_t {
-        return slots_from_bytes(strata::prefill::Prefill::bytes_needed(g, ss, c, srcp != nullptr));
-    };
-    // `lend_bytes` went with the single-cache serve loan: a participant's loan is priced by `part_bytes` from its
-    // OWN cache, and the only other user of the old helper was the serve path's own relayout.
-    auto request_chunk = [](int64_t tokens, int64_t max_chunk) -> int64_t {
-        if (tokens <= 0 || max_chunk <= 0) return 0;
-        const int64_t rounded = tokens > std::numeric_limits<int64_t>::max() - 255
-                                    ? tokens
-                                    : ((tokens + 255) / 256) * 256;
-        return std::min(max_chunk, rounded);
+        return cache_slots_for(xcache, strata::prefill::Prefill::bytes_needed(g, ss, c, srcp != nullptr));
     };
     // The loan is sized from the walk the piece takes.  The chunk above is rounded UP to the 256 grid, but the walk is decided from
     // the real token count (a piece below stream_all_min() walks staged), so a 999-token piece under a 1,024 floor was lent the
@@ -11858,46 +11836,28 @@ int main(int argc, char** argv) {
     // remainder costs close to a full pass where most experts stream: RTX 5070 12 GB, Q2_0, 14,000-32,000 tokens, 0.923-1.001 of
     // today's time; equal_cut_rule.hpp).  `one_gpu`: no layer split, no peer card, one slot, no head alias.  A layer split keeps
     // today's cut, or with STRATA_PREFILL_EQUAL=1 the older opt-in rule below (#693); STRATA_PREFILL_EQUAL=0 keeps today's cut
-    // everywhere.  `request_chunk` is unchanged (STRATA_SPLIT_SMALL_OWN uses it too).
+    // everywhere. STRATA_SPLIT_SMALL_OWN always uses today_chunk.
     static const strata::prefill::equal_cut::Cut equal_cut_one = strata::prefill::equal_cut::pick(std::getenv("STRATA_PREFILL_EQUAL"), true);
     static const strata::prefill::equal_cut::Cut equal_cut_split = strata::prefill::equal_cut::pick(std::getenv("STRATA_PREFILL_EQUAL"), false);
     auto equal_chunk = [&](int64_t tokens, int64_t max_chunk, bool one_gpu) -> int64_t {
         return strata::prefill::equal_cut::chunk(one_gpu ? equal_cut_one : equal_cut_split, tokens, max_chunk,
                                                  strata::prefill::Prefill::stream_all_min_tokens());
     };
-    // #2824: as below; a prompt with no host plan takes the cut above
-    auto planned_chunk = [&](int64_t tokens, int64_t cap, int64_t plan, bool one_gpu) -> int64_t {
+#else
+    // Builds with MMQ retain the older opt-in equal cut. Preserve the lazy
+    // stream-floor query for disabled or single-chunk requests.
+    static const bool equal_chunks = [] { const char* e = std::getenv("STRATA_PREFILL_EQUAL"); return e != nullptr && e[0] == '1'; }();
+    auto equal_chunk = [&](int64_t tokens, int64_t max_chunk, bool = false) -> int64_t {
+        if (!equal_chunks || tokens <= max_chunk || max_chunk <= 0)
+            return strata::prefill::equal_cut::today_chunk(tokens, max_chunk);
+        return strata::prefill::equal_cut::opt_in_chunk(tokens, max_chunk, strata::prefill::Prefill::stream_all_min_tokens());
+    };
+#endif
+    // The host-aware plan only changes the cut for a smaller planned chunk.
+    auto planned_chunk = [&](int64_t tokens, int64_t cap, int64_t plan, bool one_gpu = false) -> int64_t {
         if (plan <= 0 || plan >= cap || tokens <= 0) return equal_chunk(tokens, cap, one_gpu);
         return strata::program::prefill_plan::balanced_chunk(tokens, cap, plan);
     };
-#else
-    // STRATA_PREFILL_EQUAL=1 (opt-in, PR #693): a segment of `tokens` reads in n = ceil(tokens / max_chunk) chunks of EQUAL
-    // size (ceil(tokens / n) rounded up to 256) instead of full chunks and a short last one.  A chunk of
-    // stream_all_min_tokens() or more streams every expert the GPU does not hold, whatever its length, so a prompt's cost
-    // is its number of such chunks and equal chunks borrow no more slots than that count needs.  A last chunk below
-    // stream_all_min_tokens() stays as it is (it moves only the experts its own tokens route to).  Used ONLY where a
-    // segment's chunk is chosen (the serve lend, generate's prompt); `request_chunk` is unchanged because
-    // STRATA_SPLIT_SMALL_OWN uses it too.  The chunk geometry changes the rounding, so it is off by default.
-    static const bool equal_chunks = [] { const char* e = std::getenv("STRATA_PREFILL_EQUAL"); return e != nullptr && e[0] == '1'; }();
-    auto equal_chunk = [&](int64_t tokens, int64_t max_chunk) -> int64_t {
-        const int64_t plain = request_chunk(tokens, max_chunk);
-        if (!equal_chunks || tokens <= 0 || max_chunk <= 0) return plain;
-        const int64_t n = tokens / max_chunk + (tokens % max_chunk != 0);
-        const int64_t last = tokens - (n - 1) * max_chunk;
-        if (n <= 1 || last < strata::prefill::Prefill::stream_all_min_tokens()) return plain;
-        const int64_t per = tokens / n + (tokens % n != 0);
-        const int64_t rounded = per > std::numeric_limits<int64_t>::max() - 255 ? per : ((per + 255) / 256) * 256;
-        return std::min(max_chunk, rounded);
-    };
-    // #2824: the chunk a request of `tokens` reads in when the host-aware plan chose `plan` (< cap, the buffers' chunk = what the VRAM
-    // scan picked).  A prompt that fits one chunk of `cap` keeps ONE chunk, as before (a single pass reads each expert once, so the
-    // page cache cannot thrash, and splitting it would only add a pass); a longer one reads in n = ceil(tokens / plan) chunks of
-    // EQUAL size (no tiny tail), at most `cap`.
-    auto planned_chunk = [&](int64_t tokens, int64_t cap, int64_t plan) -> int64_t {
-        if (plan <= 0 || plan >= cap || tokens <= 0) return equal_chunk(tokens, cap);
-        return strata::program::prefill_plan::balanced_chunk(tokens, cap, plan);
-    };
-#endif
     // The prompt path's chunk and the slots it borrows for its buffers: the requested chunk halved until it fits,
     // or with --prefill auto the largest chunk whose buffers take at most kAutoLendPct % of the slots (a
     // lent slot's expert is streamed during the prompt and refilled after it; measured on a 12 GB card, 32K Q2_0
@@ -11973,20 +11933,22 @@ int main(int argc, char** argv) {
         break;
     }
     if (o.prefill_auto_cap > 0) auto_ceiling = std::min<int64_t>(auto_ceiling, o.prefill_auto_cap);   // #1630
-    // The auto scan used to walk a fixed list of sizes - 32768, 16384, 8192, 6144, ... - and take the first that
-    // fit.  That list is coarse exactly where a rig needs it: this one affords ~8,700 tokens and was handed 8192,
-    // and 8704 is not on it.  `bytes_needed` is a sum of (T x positive constant) terms plus a max of such sums,
-    // so it rises monotonically with T, and so does every test the scan applies - which makes the largest size
-    // that fits a bisection on the 256-token grid the prompt path already works on (`request_chunk` rounds up to
-    // it).  log2(32768/256) = 7 probes, against the list's 10, at one `bytes_needed` per probe.
-    auto biggest_chunk = [](int64_t ceiling, auto&& ok) -> int64_t {
-        if (ceiling < 256) return 0;
-        int64_t lo = 1, hi = ceiling / 256, best = 0;   // n = T / 256, and ok() is monotone in n
-        while (lo <= hi) {
-            const int64_t mid = lo + (hi - lo) / 2;
-            if (ok(mid * 256)) { best = mid * 256; lo = mid + 1; } else hi = mid - 1;
+    namespace fit = strata::prefill::fit_out;
+    const fit::ChunkLimits chunk_limits{o.prefill_auto_max, o.max_context, o.prefill_auto_cap};
+    // The ring consumes the same bytes at any tail size. Discount only
+    // the reduction in the chunk's own buffers when pricing a short tail.
+    auto nonring_bytes = [&](const strata::core::SessionState& session, int64_t c, int64_t tail) {
+        const uint64_t nr = strata::prefill::Prefill::bytes_needed_no_ring(g, session, c, srcp != nullptr);
+#if defined(STRATA_PREFILL_FUSED) && !defined(STRATA_PREFILL_MMQ)
+        if (tail >= 0) {
+            const uint64_t full = strata::prefill::Prefill::bytes_needed(g, session, c, srcp != nullptr);
+            const uint64_t at = strata::prefill::Prefill::bytes_needed(g, session, c, srcp != nullptr, tail);
+            return nr - std::min(nr, full - std::min(full, at));
         }
-        return best;
+#else
+        (void) tail;
+#endif
+        return nr;
     };
     // `tail` (>= 0, a build without MMQ): the serve scan's tail-0 count (fit_out_rule.hpp), priced as that scan prices it, for
     // the RAM copy's lend region; 0.1.39's chunk keeps today's tail.  -1: today's count (every other caller).
@@ -11994,7 +11956,7 @@ int main(int argc, char** argv) {
 #if defined(STRATA_PREFILL_FUSED) && !defined(STRATA_PREFILL_MMQ)
         auto slots_for = [&](int64_t c) -> int64_t {
             return tail < 0 ? lend_slots(c)
-                            : slots_from_bytes(strata::prefill::Prefill::bytes_needed(g, ss, c, srcp != nullptr, tail));
+                            : cache_slots_for(xcache, strata::prefill::Prefill::bytes_needed(g, ss, c, srcp != nullptr, tail));
         };
         auto old_slots = lend_slots;
 #else
@@ -12005,15 +11967,10 @@ int main(int argc, char** argv) {
         // 0.1.39's list with its ring (also the size up to which a prompt keeps that ring under #583)
         auto old_rule = [&]() -> int64_t {
             strata::prefill::Prefill::set_ring_budget(0, 0);
-            static constexpr int64_t kAutoChunks[] = {32768, 16384, 8192, 6144, 4096, 3072, 2048, 1024, 512, 256};
-            for (const int64_t c : kAutoChunks) {
-                // above 8192: only when asked for, and only when a prompt of the context can use it
-                if (c > 8192 && (c > o.prefill_auto_max || c > o.max_context)) continue;
-                if (o.prefill_auto_cap > 0 && c > o.prefill_auto_cap) continue;   // #1630
+            return chunk_limits.default_ring_chunk([&](int64_t c) {
                 const int64_t k = old_slots(c);
-                if (k + g_lend_keep <= xcache.slots() && k * 100 <= kAutoLendPct * xcache.slots()) return c;
-            }
-            return 0;
+                return k + g_lend_keep <= xcache.slots() && k * 100 <= kAutoLendPct * xcache.slots();
+            });
         };
         if (o.prefill_auto && !strata::prefill::Prefill::ring_bytes_enabled()) {   // STRATA_RING_BYTES=0: 0.1.39's list
             const int64_t c = old_rule();
@@ -12028,9 +11985,8 @@ int main(int argc, char** argv) {
             // a chunk token ~0.05, so the 69 slots between a full ring and 8192's 130 are worth more than the
             // 512 chunk tokens they cost - and once the ring IS full, shrinking the chunk further buys nothing.
             // So: the largest chunk that still leaves the ring full.  Only a rig where no chunk at all can afford
-            // one falls back to the old rule, which takes the largest chunk whose ring clears kRingMin (the
+            // one falls back to the old rule, which takes the largest chunk whose ring clears the 16-slot staging floor (the
             // value at or below which ring_slots() returns STAGE and streaming is off).
-            constexpr int64_t kRingMin = 16;
             const int64_t small = old_rule();   // 0.1.39's chunk (and its ring for the prompts that fit it)
             const int64_t ring_max = strata::prefill::Prefill::ring_cap_for(small);
             const int64_t budget = std::min(xcache.slots() - g_lend_keep, kAutoLendPct * xcache.slots() / 100);
@@ -12042,34 +11998,13 @@ int main(int argc, char** argv) {
             // against chunk 6144/ring 199, 8192 was refused where the same bytes afford a ~87-slot ring.
             const int64_t blob = (int64_t) strata::kernels::cpu::expert_layout().max_blob;
             const uint64_t avail = bytes_from_slots(budget);
-            auto room_of = [&](int64_t t) -> int64_t {
-#if defined(STRATA_PREFILL_FUSED) && !defined(STRATA_PREFILL_MMQ)
-                uint64_t nonring = strata::prefill::Prefill::bytes_needed_no_ring(g, ss, t, srcp != nullptr);
-                if (tail >= 0) {   // the chunk's own buffers at that tail, as the serve scan's ring_room (the ring's bytes do not depend on it)
-                    const uint64_t full = strata::prefill::Prefill::bytes_needed(g, ss, t, srcp != nullptr);
-                    const uint64_t at = strata::prefill::Prefill::bytes_needed(g, ss, t, srcp != nullptr, tail);
-                    nonring -= std::min(nonring, full - std::min(full, at));
-                }
-#else
-                const uint64_t nonring = strata::prefill::Prefill::bytes_needed_no_ring(g, ss, t, srcp != nullptr);
-#endif
-                return std::min((int64_t) ((avail - std::min(avail, nonring)) / (uint64_t) blob), ring_max);
+            auto room_of = [&](int64_t t) {
+                return fit::ring_room(avail, nonring_bytes(ss, t, tail), (uint64_t) blob, ring_max);
             };
-            // `room_of` is capped at ring_max, so "the ring is full" is exactly room == ring_max, and both that
-            // test and the ones below it only get harder as t grows - the bisection stays valid.
-            auto scan = [&](int64_t floor) -> int64_t {
-                return biggest_chunk(auto_ceiling, [&](int64_t t) -> bool {
-                    const int64_t room = room_of(t);
-                    if (room < floor) return false;
-                    strata::prefill::Prefill::set_ring_budget((int) room, 0);
-                    // ring_slots() now returns `room` - unless STRATA_PREFILL_RING overrides it, in which case the
-                    // chunk has to fit THAT ring, which is the pre-fix rule and the A/B arm
-                    const int64_t k = slots_for(t);
-                    return k + g_lend_keep <= xcache.slots() && k * 100 <= kAutoLendPct * xcache.slots();
-                });
-            };
-            int64_t c = scan(ring_max);
-            if (c == 0 && ring_max < strata::prefill::Prefill::ring_default_slots()) c = scan(kRingMin);
+            const int64_t c = fit::scan_ring<strata::prefill::Prefill>(auto_ceiling, ring_max, room_of, [&](int64_t t) {
+                const int64_t k = slots_for(t);
+                return k + g_lend_keep <= xcache.slots() && k * 100 <= kAutoLendPct * xcache.slots();
+            });
             // a prompt that fits 0.1.39's chunk keeps 0.1.39's ring (one chunk: the smaller ring only slowed it)
             if (small >= c) {   // the scan bought nothing: 0.1.39's choice
                 strata::prefill::Prefill::set_ring_budget(0, 0);
@@ -12096,16 +12031,9 @@ int main(int argc, char** argv) {
     // measured PCIe rate and a drive-speed class, and the least predicted prompt time wins.  A set that fits the page cache
     // keeps today's pick untouched.  Advisory: --prefill N and STRATA_PREFILL_RING are the operator's, and
     // STRATA_PREFILL_HOST_PLAN=0 turns this off.  No weights or experts change; only the chunk shape (rounding).
-    //   fits_vram(c)       whether every participant can lend chunk c at the ring currently set
-    //   lend_of(c, bytes, slots)   the cache bytes and slots the loan of chunk c takes at the ring currently set
-    //   ring_full(c)       the largest ring slot count on offer for chunk c
-    //   restore()          puts the ring state back as the VRAM pick left it
-    // Returns the chunk to use (== `chunk` when nothing changes); the ring state is set for it.
     auto host_plan_chunk = [&](int64_t chunk, uint64_t gpu_cache_bytes, int64_t cache_slots,
-                               const std::function<bool(int64_t)>& fits_vram,
-                               const std::function<void(int64_t, uint64_t&, int64_t&)>& lend_of,
-                               const std::function<int64_t(int64_t)>& ring_full,
-                               const std::function<void()>& restore, int64_t tokens_hint = 0) -> int64_t {
+                               const auto& fits_vram, const auto& loan_bytes, const auto& ring_full,
+                               const auto& restore, int64_t tokens_hint = 0) -> int64_t {
         namespace pp = strata::program::prefill_plan;
         const char* off = std::getenv("STRATA_PREFILL_HOST_PLAN");
         if (!o.prefill_auto || chunk <= 0 || srcp != &src || (off != nullptr && off[0] == '0') ||
@@ -12117,9 +12045,8 @@ int main(int argc, char** argv) {
         if (total == 0 || gpu_cache_bytes >= total) return chunk;   // the GPU holds every expert: no file tier
         const auto hm = strata::core::sample_host_memory();
         if (!hm) return chunk;
-        const uint64_t slack = 1200ull << 20;   // MemAvailable overstates what the cache can hold (~1 GiB on the #2824 box)
         pp::Host host;
-        host.page_cache = src.unbuffered() ? 0 : (hm->available > slack ? hm->available - slack : 0);
+        host.page_cache = pp::page_cache_bytes(hm->available, src.unbuffered());
         host.h2d_gbps = g_last_h2d_gbps > 0.0 ? g_last_h2d_gbps : 12.0;
         std::string why;
         host.ssd_gbps = drive_read_gbps(o.native_preset.empty() ? o.pack : o.native_preset, why);   // where the experts live
@@ -12127,59 +12054,18 @@ int main(int argc, char** argv) {
             host.compute_tok_s = std::atof(e);
         const uint64_t ram_copy = src.complement_ready() ? src.resident_bytes() : 0;
         const int64_t kept_slots = src.complement_ready() ? src.resident_lent_slots() : 0;
-        const uint64_t slot_avg = cache_slots > 0 ? gpu_cache_bytes / (uint64_t) cache_slots : 0;
-        const uint64_t kept_bytes = (uint64_t) std::max<int64_t>(0, kept_slots) * slot_avg;   // the copy's lend region
-        pp::Tier tier;
-        tier.experts_total = total;
-        tier.gpu_cache = gpu_cache_bytes;
-        const uint64_t ram_outside_gpu = ram_copy > kept_bytes ? ram_copy - kept_bytes : 0;
-        tier.file_tier = total > gpu_cache_bytes + ram_outside_gpu ? total - gpu_cache_bytes - ram_outside_gpu : 0;
-        tier.extra_file = o.ple_gguf.empty() ? 0 : (350ull << 20);   // PLE rows the prompt touches (#2824: ~0.35 GiB)
+        const auto placement = pp::placement(total, gpu_cache_bytes, cache_slots, ram_copy, kept_slots, !o.ple_gguf.empty());
         const int64_t tokens = tokens_hint > 0 ? tokens_hint
                                                : std::max<int64_t>(chunk, std::min<int64_t>(std::max<int64_t>(o.max_context, 4096), 32768));
-        std::vector<pp::Option> opts;
-        auto add = [&](int64_t c, int64_t ring_req) {
-            strata::prefill::Prefill::set_ring_budget((int) ring_req, 0);
-            if (!fits_vram(c)) return;
-            pp::Option op;
-            op.chunk = c;
-            op.ring = strata::prefill::Prefill::ring_slots_for(c);
-            op.ring_full = ring_full(c);
-            uint64_t lb = 0;
-            int64_t ls = 0;
-            lend_of(c, lb, ls);
-            op.lend_bytes = lb;
-            op.lend_kept = std::min<uint64_t>(lb, kept_bytes);
-            for (const pp::Option& e : opts) if (e.chunk == op.chunk && e.ring == op.ring) return;
-            opts.push_back(op);
-        };
-        // today's pick first, priced under the ring state it left
         restore();
-        pp::Option base;
-        base.chunk = chunk;
-        base.ring = strata::prefill::Prefill::ring_slots_for(chunk);
-        base.ring_full = ring_full(chunk);
-        {
-            uint64_t lb = 0;
-            int64_t ls = 0;
-            lend_of(chunk, lb, ls);
-            base.lend_bytes = lb;
-            base.lend_kept = std::min<uint64_t>(lb, kept_bytes);
-        }
-        opts.push_back(base);
-        for (int64_t c = chunk; c >= 512; c -= 256) {
-            const int64_t full = ring_full(c);
-            add(c, (int) full);
-            if (full > 32) add(c, (int) (full / 2));
-            if (full > 16) add(c, 16);
-        }
-        pp::Pick pick = pp::choose(host, tier, tokens, opts, 0);
+        const auto opts = pp::candidates<strata::prefill::Prefill>(chunk, placement.kept_bytes, fits_vram, loan_bytes, ring_full);
+        const auto pick = pp::choose(host, placement.tier, tokens, opts, 0);
         std::fprintf(stderr, "%s\n", pp::describe(pick, host, tokens).c_str());
         std::fprintf(stderr, "strata: prefill plan inputs: %.1f GiB experts, %.1f GiB in the GPU caches, %.1f GiB RAM copy "
                              "(%lld lend slots kept), file tier %.1f GiB; %.1f GiB available for the page cache%s; PCIe %.1f GB/s; "
                              "drive %.2f GB/s (%s); a %lld-token prompt\n",
                      (double) total / pp::kGiB, (double) gpu_cache_bytes / pp::kGiB, (double) ram_copy / pp::kGiB,
-                     (long long) kept_slots, (double) tier.file_tier / pp::kGiB, (double) host.page_cache / pp::kGiB,
+                     (long long) kept_slots, (double) placement.tier.file_tier / pp::kGiB, (double) host.page_cache / pp::kGiB,
                      src.unbuffered() ? " (the file tier reads unbuffered: none)" : "", host.h2d_gbps, host.ssd_gbps, why.c_str(),
                      (long long) tokens);
         if (!pick.changed) {
@@ -12642,8 +12528,7 @@ int main(int argc, char** argv) {
                 // (every stage within g_lend_keep and kAutoLendPct), rather than over-reserving for an unreachable
                 // auto_ceiling (e.g. 32768 when the cards fit 8192).
                 auto split_auto_fits = [&](int64_t c) -> bool {
-                    if (c > 8192 && (c > o.prefill_auto_max || c > o.max_context)) return false;
-                    if (o.prefill_auto_cap > 0 && c > o.prefill_auto_cap) return false;
+                    if (!chunk_limits.allows(c)) return false;
                     for (size_t i = 0; i <= stages.size(); ++i) {
                         const strata::core::ExpertCache& xc = i == 0 ? xcache : stages[i - 1]->cache;
                         const strata::core::SessionState& ses = i == 0 ? ss : stages[i - 1]->ss;
@@ -12659,16 +12544,11 @@ int main(int argc, char** argv) {
                         const int64_t k = strata::program::split_lend_slots(
                             xc.slots(), xc.bytes(), xc.slot_offsets(),
                             (uint64_t) strata::kernels::cpu::expert_layout().max_blob, need);
-                        if (k <= 0 || k + g_lend_keep > xc.slots() || k * 100 > kAutoLendPct * xc.slots()) return false;
+                        if (!fit::loan_fits(k, xc.slots(), g_lend_keep, kAutoLendPct, true)) return false;
                     }
                     return true;
                 };
-                int64_t lo = 1, hi = bound / 256, best = 0;
-                while (lo <= hi) {
-                    const int64_t mid = lo + (hi - lo) / 2;
-                    if (split_auto_fits(mid * 256)) { best = mid * 256; lo = mid + 1; }
-                    else hi = mid - 1;
-                }
+                const int64_t best = fit::biggest_chunk(bound, split_auto_fits);
                 if (best >= 256) bound = best;
             }
             static const bool own_ok = [] {
@@ -13086,12 +12966,6 @@ int main(int argc, char** argv) {
             int64_t lent_chunk = 0;
             std::vector<std::pair<int32_t, int32_t>> lent;
         };
-        // bytes -> slots for one cache: exact when it knows its per-slot offsets (a native pack's blobs differ
-        // per layer), otherwise max_blob each.
-        auto cache_slots_for = [&](const strata::core::ExpertCache& xc, uint64_t need) -> int64_t {
-            return strata::program::split_lend_slots(xc.slots(), xc.bytes(), xc.slot_offsets(),
-                                                     (uint64_t) strata::kernels::cpu::expert_layout().max_blob, need);
-        };
         auto on_part_device = [](int dev) { return strata::core::OnDevice(dev); };
         // `tail` (>= 0): the lent fused layout's MMQ tail in tokens (loan_rules.hpp); -1: today's floor - 1
         auto part_slots = [&](const PfPart& p, int64_t c, int64_t tail = -1) -> int64_t {
@@ -13135,8 +13009,7 @@ int main(int argc, char** argv) {
 #else
                 const int64_t k = part_slots(p, c);
 #endif
-                if (k <= 0 || k + g_lend_keep > p.cache->slots()) return false;
-                return !(cap && k * 100 > kAutoLendPct * p.cache->slots());
+                return fit::loan_fits(k, p.cache->slots(), g_lend_keep, kAutoLendPct, cap);
             };
             // `only`: CUDA0's cache alone (#448: what one GPU would choose, for the log below); null: every one
             auto fits = [&](int64_t c, bool cap, const PfPart* only = nullptr) -> bool {
@@ -13145,20 +13018,8 @@ int main(int argc, char** argv) {
                     if (!fits_one(p, c, cap)) return false;
                 return true;
             };
-            // The chunk and the ring are one budget.  The ring used to be a fixed 384 slots taken off the top
-            // before the chunk was considered: 506 MiB on a Q2_0 pack, where it was tuned, but 1,912 MiB on
-            // Q8_0, more than half an 8 GB card's cache - which is what kept that card at a 1024-token chunk.
-            // Size the chunk first and hand the ring what the smallest participant leaves over, up to the ring's
-            // byte budget - but hand it ALL of it, as in plan_lend: the ring is the better buy per byte (the
-            // measurements are there), so the chunk to take is the largest one that still leaves the ring full,
-            // not the largest one that leaves it anything at all.  kRingMin is the fallback floor for a rig where
-            // no chunk can afford a full ring; ring_slots() returns STAGE at or below it, which turns streaming
-            // off.
-            constexpr int64_t kRingMin = 16;
-            // The room is a BYTE budget, as in plan_lend: a ring slot is max_blob bytes, but a cache slot holds
-            // its own layer's blob, which on this rig averages 0.85 of it.  In slots the ring looked 18% cheaper
-            // than it is, and a chunk whose ring only fitted after that discount was refused outright - the scan
-            // stopped one step short while the chunk it did take had room to spare for the cap-sized ring.
+            // Every stage must afford the same ring. Price buffers on the
+            // stage's own device, then use the smallest remaining budget.
             const int64_t kBlob = (int64_t) strata::kernels::cpu::expert_layout().max_blob;
             auto ring_room = [&](int64_t c, const PfPart* only, int64_t cap) -> int64_t {
                 int64_t room = cap;
@@ -13172,24 +13033,19 @@ int main(int argc, char** argv) {
                     const uint64_t avail = part_bytes(p, (int32_t) (p.cache->slots() - budget));
                     const uint64_t nonring = strata::program::split_part_figure(on_part_device, p.dev, [&] {
 #if defined(STRATA_PREFILL_FUSED) && !defined(STRATA_PREFILL_MMQ)
-                        // after fit_out's case: the chunk's own buffers at tail 0 (the ring's bytes do not depend on the tail)
-                        const uint64_t nr = strata::prefill::Prefill::bytes_needed_no_ring(g, *p.ses, c, srcp != nullptr);
-                        if (pf_fit_tail < 0) return nr;
-                        const uint64_t full = strata::prefill::Prefill::bytes_needed(g, *p.ses, c, srcp != nullptr);
-                        const uint64_t at0 = strata::prefill::Prefill::bytes_needed(g, *p.ses, c, srcp != nullptr, pf_fit_tail);
-                        return nr - std::min(nr, full - std::min(full, at0));
+                        return nonring_bytes(*p.ses, c, pf_fit_tail);
 #else
-                        return strata::prefill::Prefill::bytes_needed_no_ring(g, *p.ses, c, srcp != nullptr);
+                        return nonring_bytes(*p.ses, c, -1);
 #endif
                     });
-                    room = std::min(room, (int64_t) ((avail - std::min(avail, nonring)) / (uint64_t) kBlob));
+                    room = fit::ring_room(avail, nonring, (uint64_t) kBlob, room);
                 }
                 return room;
             };
             // The largest chunk on the 256-token grid that `only` - or, with null, every stage - can lend with the
             // ring still at its full byte budget (ring_room is capped at ring_max, so that is room == ring_max),
             // under the operator's ceiling (auto_ceiling keeps a bare `auto` at 8192, #282).  Failing that, the
-            // largest chunk whose ring clears kRingMin.
+            // largest chunk whose ring clears the 16-slot staging floor.
             // 0.1.39's list with its ring: the chunk it would pick, and the size up to which a prompt keeps that ring
             auto old_pick = [&](const PfPart* only) -> int64_t {
                 strata::prefill::Prefill::set_ring_budget(0, 0);
@@ -13199,13 +13055,7 @@ int main(int argc, char** argv) {
                 pf_fit_tail = -1;
                 struct Back { int64_t& t; int64_t v; ~Back() { t = v; } } back{pf_fit_tail, fit_tail_was};
 #endif
-                static constexpr int64_t kAutoChunks[] = {32768, 16384, 8192, 6144, 4096, 3072, 2048, 1024, 512, 256};
-                for (const int64_t c : kAutoChunks) {
-                    if (c > 8192 && (c > o.prefill_auto_max || c > o.max_context)) continue;   // #282, as plan_lend
-                    if (o.prefill_auto_cap > 0 && c > o.prefill_auto_cap) continue;   // #1630
-                    if (fits(c, true, only)) return c;
-                }
-                return 0;
+                return chunk_limits.default_ring_chunk([&](int64_t c) { return fits(c, true, only); });
             };
             auto scan = [&](const PfPart* only) -> int64_t {
                 if (!o.prefill_auto) {   // an explicit --prefill is the operator's number, and a loan of it only has to fit
@@ -13216,18 +13066,9 @@ int main(int argc, char** argv) {
                 if (!strata::prefill::Prefill::ring_bytes_enabled()) return old_pick(only);   // STRATA_RING_BYTES=0
                 const int64_t small = old_pick(only);
                 const int64_t cap = strata::prefill::Prefill::ring_cap_for(small);
-                auto probe = [&](int64_t floor) -> int64_t {
-                    return biggest_chunk(auto_ceiling, [&](int64_t t) -> bool {
-                        const int64_t room = ring_room(t, only, cap);
-                        if (room < floor) return false;
-                        strata::prefill::Prefill::set_ring_budget((int) room, 0);
-                        // ring_slots() now returns `room` - unless STRATA_PREFILL_RING overrides it, in which
-                        // case the chunk has to fit THAT ring, which is the pre-fix rule and the A/B arm
-                        return fits(t, true, only);
-                    });
-                };
-                int64_t c = probe(cap);
-                if (c == 0 && cap < strata::prefill::Prefill::ring_default_slots()) c = probe(kRingMin);
+                const int64_t c = fit::scan_ring<strata::prefill::Prefill>(
+                    auto_ceiling, cap, [&](int64_t t) { return ring_room(t, only, cap); },
+                    [&](int64_t t) { return fits(t, true, only); });
                 return std::max(c, small);   // never a smaller chunk than 0.1.39's
             };
             int64_t chunk = scan(nullptr);
@@ -13298,9 +13139,26 @@ int main(int argc, char** argv) {
                     small >= chunk ? 0 : (int) ring_room(chunk, nullptr, strata::prefill::Prefill::ring_cap_for(small)),
                     small);
             }
-            // #2824: the VRAM pick, priced against the host (RAM left for the page cache, the displaced experts with no RAM
-            // backup, the drive): a smaller chunk / ring when the file set the prompt re-reads outgrows the page cache.
-            // The RAM copy is built by now, so its bytes and the lend slots it kept are known.
+            // Price both the initial layout and a possible tail-0 layout
+            // against the same set of caches and the RAM copy.
+            auto host_plan_parts = [&](int64_t candidate, int64_t cap, int64_t tail, const auto& restore) {
+                uint64_t gc_bytes = 0;
+                int64_t gc_slots = 0;
+                for (const PfPart& p : pf_parts) {
+                    gc_bytes += (uint64_t) std::max<int64_t>(0, (int64_t) p.cache->bytes());
+                    gc_slots += p.cache->slots();
+                }
+                auto loan_bytes = [&](int64_t c) {
+                    uint64_t bytes = 0;
+                    for (const PfPart& p : pf_parts) {
+                        const int64_t k = part_slots(p, c, tail);
+                        if (k > 0) bytes += part_bytes(p, (int32_t) (p.cache->slots() - k));
+                    }
+                    return bytes;
+                };
+                return host_plan_chunk(candidate, gc_bytes, gc_slots, [&](int64_t c) { return fits(c, true); },
+                                       loan_bytes, [&](int64_t c) { return ring_room(c, nullptr, cap); }, restore);
+            };
             const int64_t chunk_vram = chunk;
             if (chunk > 0 && o.prefill_auto && strata::prefill::Prefill::ring_bytes_enabled()) {
                 const int64_t small0 = old_pick(nullptr);
@@ -13308,25 +13166,7 @@ int main(int argc, char** argv) {
                 const int64_t ring0 = small0 >= chunk ? 0 : ring_room(chunk, nullptr, cap0);
                 auto restore_ring = [&] { strata::prefill::Prefill::set_ring_budget((int) ring0, small0); };
                 restore_ring();
-                uint64_t gc_bytes = 0;
-                int64_t gc_slots = 0;
-                for (const PfPart& p : pf_parts) {
-                    gc_bytes += (uint64_t) std::max<int64_t>(0, (int64_t) p.cache->bytes());
-                    gc_slots += p.cache->slots();
-                }
-                chunk = host_plan_chunk(
-                    chunk, gc_bytes, gc_slots, [&](int64_t c) { return fits(c, true, nullptr); },
-                    [&](int64_t c, uint64_t& bytes, int64_t& slots) {
-                        bytes = 0;
-                        slots = 0;
-                        for (const PfPart& p : pf_parts) {
-                            const int64_t k = part_slots(p, c);
-                            if (k <= 0) continue;
-                            slots += k;
-                            bytes += part_bytes(p, (int32_t) (p.cache->slots() - k));
-                        }
-                    },
-                    [&](int64_t c) { return ring_room(c, nullptr, cap0); }, restore_ring);
+                chunk = host_plan_parts(chunk, cap0, -1, restore_ring);
             }
             // the buffers stay sized for today's chunk; the plan's smaller chunk applies to prompts longer than it (planned_chunk)
             if (chunk > 0 && chunk != chunk_vram) {
@@ -13357,25 +13197,7 @@ int main(int argc, char** argv) {
                     auto restore1 = [&] { strata::prefill::Prefill::set_ring_budget((int) ring1, small1); };
                     restore1();
                     if (c_new != chunk) {
-                        uint64_t gc_bytes = 0;
-                        int64_t gc_slots = 0;
-                        for (const PfPart& p : pf_parts) {
-                            gc_bytes += (uint64_t) std::max<int64_t>(0, (int64_t) p.cache->bytes());
-                            gc_slots += p.cache->slots();
-                        }
-                        const int64_t planned = host_plan_chunk(
-                            c_new, gc_bytes, gc_slots, [&](int64_t c) { return fits(c, true, nullptr); },
-                            [&](int64_t c, uint64_t& bytes, int64_t& slots) {
-                                bytes = 0;
-                                slots = 0;
-                                for (const PfPart& p : pf_parts) {
-                                    const int64_t k = part_slots(p, c, pf_fit_tail);
-                                    if (k <= 0) continue;
-                                    slots += k;
-                                    bytes += part_bytes(p, (int32_t) (p.cache->slots() - k));
-                                }
-                            },
-                            [&](int64_t c) { return ring_room(c, nullptr, cap1); }, restore1);
+                        const int64_t planned = host_plan_parts(c_new, cap1, pf_fit_tail, restore1);
                         if (planned != c_new) c_new = chunk;
                     }
                     if (c_new == chunk) {   // today's count and today's ring
@@ -13865,7 +13687,7 @@ int main(int argc, char** argv) {
         int64_t split_small = 0, split_small_max = 0;
         if (multi_gpu && !pf_parts.empty() && !host_res.empty()) {
             const char* v = std::getenv("STRATA_SPLIT_SMALL_OWN");
-            const int64_t S = v ? request_chunk(std::atoll(v), o.prefill_chunk) : 0;
+            const int64_t S = v ? strata::prefill::equal_cut::today_chunk(std::atoll(v), o.prefill_chunk) : 0;
             const char* vm = std::getenv("STRATA_SPLIT_SMALL_MAX");
             split_small = S;
             split_small_max = S > 0 ? std::max<int64_t>(S, vm ? std::atoll(vm) : S) : 0;
@@ -22960,14 +22782,7 @@ int main(int argc, char** argv) {
                 if (const char* f = std::getenv("STRATA_FOLLOW"); f != nullptr && f[0] != '\0') {
                     std::ifstream in(f);
                     std::string line;
-                    while (std::getline(in, line)) {
-                        std::vector<int32_t> ids;
-                        for (const char* q = line.c_str(); *q != '\0';) {
-                            if (*q >= '0' && *q <= '9') { ids.push_back((int32_t) std::atoi(q)); while (*q >= '0' && *q <= '9') ++q; }
-                            else ++q;
-                        }
-                        v.push_back(std::move(ids));
-                    }
+                    while (std::getline(in, line)) v.push_back(strata::program::follow_ids(line));
                 }
                 return v;
             }();
@@ -22995,11 +22810,7 @@ int main(int argc, char** argv) {
             if (fol_dir != nullptr && fol == nullptr) {
                 std::ifstream in(std::string(fol_dir) + "/" + prompt_key + ".txt");
                 std::string line;
-                if (in && std::getline(in, line))
-                    for (const char* q = line.c_str(); *q != '\0';) {
-                        if (*q >= '0' && *q <= '9') { fol_keyed.push_back((int32_t) std::atoi(q)); while (*q >= '0' && *q <= '9') ++q; }
-                        else ++q;
-                    }
+                if (in && std::getline(in, line)) fol_keyed = strata::program::follow_ids(line);
                 if (!fol_keyed.empty()) fol = &fol_keyed;
             }
             const bool dump_on = dump_dir != nullptr && fol == nullptr;
@@ -23049,6 +22860,16 @@ int main(int argc, char** argv) {
             // GEN hold=N:ID: on until ID is emitted; meanwhile the request's cap is min(max_new, N)
             bool hold_on = req_hold_n > 0 && req_hold_id >= 0;
             auto cap_now = [&]() -> int64_t { return hold_on ? std::min<int64_t>(max_new, req_hold_n) : (int64_t) max_new; };
+            // The serial and pipelined verifiers must leave the same live
+            // prefix at a hold, an EOS token or the request's output cap.
+            auto limit_commit = [&](int accepted, const int32_t* predictions) {
+                if (!stop_bound && !hold_on) return accepted;
+                const int64_t remaining = strata::core::serve_hold_remaining(
+                    accepted + 1, produced_n, max_new, hold_on ? req_hold_n : -1, req_hold_id, predictions);
+                return strata::core::serve_stop_bound(accepted + 1, remaining, predictions, [&](int32_t y) {
+                    return std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
+                }) - 1;
+            };
             const Clock::time_point d0 = Clock::now();
             // STRATA_DECODE_TIMING=1: where a request's decode time goes (one line per request)
             static const bool dec_timing = std::getenv("STRATA_DECODE_TIMING") != nullptr;
@@ -23426,16 +23247,8 @@ int main(int argc, char** argv) {
                         if (v.service(&drive_pool_split, SDf(A), err) < 0) return die(err);
                         if (v.done(err)) {
                             if (!v.pl_finish(outp.data(), err)) return die(err);
-                            if (fol != nullptr) {   // STRATA_FOLLOW / STRATA_FOLLOW_DIR: the forced continuation stands in for the head's picks
-                                bool valid = true;
-                                for (int i = 0; i < A.T; ++i) {
-                                    const int64_t fi = produced_n + i;
-                                    if (fi >= (int64_t) fol->size()) continue;
-                                    if (valid) { ++fol_rows; fol_same += outp[(size_t) i] == (*fol)[(size_t) fi] ? 1 : 0; }
-                                    outp[(size_t) i] = (*fol)[(size_t) fi];
-                                    valid = valid && i + 1 < A.T && A.tok[i + 1] == outp[(size_t) i];
-                                }
-                            }
+                            if (fol != nullptr)
+                                strata::program::VerifyWindow{A.tok, A.T}.follow(outp.data(), *fol, produced_n, fol_rows, fol_same);
                             A.s1_done = true;
                             tre("F1", A.seq, A.T);
                         } else if (!err.empty()) return die(err);
@@ -23650,14 +23463,8 @@ int main(int argc, char** argv) {
                         if (mtp.chain_poll(err) < 0) return die(err);
                     if (chain_kind != 0 && !B.launched && !B.made) B = PW{};
                     chain_kind = 0;
-                    int a = 0;
-                    while (a < A.T - 1 && A.tok[a + 1] == outp[(size_t) a]) ++a;
-                    if (stop_bound || hold_on)   // (a hold always bounds the commit: the server's next pass continues from it)
-                        a = strata::core::serve_stop_bound(a + 1, strata::core::serve_hold_remaining(a + 1, produced_n, max_new,
-                                                               hold_on ? req_hold_n : -1, req_hold_id, outp.data()),
-                                                           outp.data(), [&](int32_t y) {
-                            return std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
-                        }) - 1;
+                    const strata::program::VerifyWindow verify_window{A.tok, A.T};
+                    int a = limit_commit(verify_window.accepted(outp.data()), outp.data());
                     // STOP arrived while A was in flight: A is dropped whole (serve_skip_stopped_window), not committed on any stage and not
                     // printed.  A front stage that B ran on has A committed speculatively (A.com): it goes back to the snapshot taken before
                     // A, with no replay (undo_keep 0); a stage B never reached never committed A.
@@ -24029,12 +23836,9 @@ int main(int argc, char** argv) {
                 const bool timed_round = !first_window;
                 const Clock::time_point round0 = Clock::now();
                 if (p + T > o.max_context) break;
-                window[0] = x;
-                for (int i = 1; i < T_mtp; ++i)
-                    window[(size_t) i] = merged     ? (int32_t) ids[(size_t) (p + i)]
-                                         : from_sfx ? sbuf[(size_t) i - 1]
-                                                    : drafts[(size_t) i - 1];
-                for (int i = 0; i < chain_n; ++i) window[(size_t) (T_mtp + i)] = cbuf[(size_t) i];
+                const strata::program::VerifyWindow verify_window{window.data(), T, merged};
+                if (merged) verify_window.prepare(x, ids.data() + p + 1, chain_n, cbuf.data());
+                else verify_window.prepare(x, from_sfx ? sbuf.data() : drafts.data(), chain_n, cbuf.data());
                 if (!keep_sync()) { std::printf("ERR %s\n", err.c_str()); return 1; }
                 drive.d.layers = 0;
                 drive.d.experts = 0;
@@ -24245,38 +24049,15 @@ int main(int argc, char** argv) {
                     finish = "cancel";
                     break;
                 }
-                if (fol != nullptr) {   // STRATA_FOLLOW: the forced continuation stands in for the argmax (row i answers continuation index produced_n + i)
-                    bool valid = true;   // (a merged window's prompt rows are the prompt's: every row's inputs are the text)
-                    for (int i = 0; i < T; ++i) {
-                        const int64_t fi = produced_n + i - (merged ? T - 1 : 0);
-                        if (fi >= 0 && fi < (int64_t) fol->size()) {
-                            if (valid) { ++fol_rows; fol_same += outv[(size_t) i] == (*fol)[(size_t) fi] ? 1 : 0; }
-                            outv[(size_t) i] = (*fol)[(size_t) fi];
-                        }
-                        if (!merged) valid = valid && i + 1 < T && window[(size_t) i + 1] == outv[(size_t) i];
-                    }
-                }
-                int a = merged ? T - 1 : 0;   // a merged window commits every row, as the prompt windows do
-                while (a < T - 1 && window[(size_t) a + 1] == outv[(size_t) a]) ++a;
-                if (fol != nullptr && fol_lp != nullptr) {   // rows 0..a have valid logits (their inputs are the accepted tokens)
-                    std::vector<int32_t> fol_tg((size_t) a + 1, -1);
-                    for (int i = 0; i <= a; ++i) {
-                        const int64_t fi = produced_n + i - (merged ? T - 1 : 0);
-                        fol_tg[(size_t) i] = merged && i < T - 1 ? window[(size_t) i + 1]
-                                           : (fi >= 0 && fi < (int64_t) fol->size()) ? (*fol)[(size_t) fi] : -1;
-                    }
+                if (fol != nullptr) verify_window.follow(outv.data(), *fol, produced_n, fol_rows, fol_same);
+                int a = verify_window.accepted(outv.data());
+                if (fol != nullptr && fol_lp != nullptr) {
+                    auto fol_tg = verify_window.logprob_targets(*fol, produced_n, a);
                     std::string fe;
                     if (!ver.window_logprobs(fol_tg.data(), a + 1, p, 248046, fol_lp, fe))
                         std::fprintf(stderr, "strata serve: STRATA_FOLLOW_LOGPOS: %s\n", fe.c_str());
                 }
-                // A merged window contains prompt rows: every one must still be committed.
-                // Otherwise do not cache accepted rows whose outputs this request cannot emit.
-                if ((stop_bound || hold_on) && !merged)
-                    a = strata::core::serve_stop_bound(a + 1, strata::core::serve_hold_remaining(a + 1, produced_n, max_new,
-                                                           hold_on ? req_hold_n : -1, req_hold_id, outv.data()),
-                                                       outv.data(), [&](int32_t y) {
-                        return std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
-                    }) - 1;
+                if (!merged) a = limit_commit(a, outv.data());
                 if (from_sfx) { ++sfx_windows; sfx_drafts += T - 1; sfx_ok += a; }
                 if (chain_n > 0) { ++chain_windows; chain_drafts += chain_n; chain_ok += std::max(0, a - (T_mtp - 1)); }
                 if (!from_sfx && !first_window)
@@ -25276,24 +25057,17 @@ int main(int argc, char** argv) {
                         const int64_t kk = lend_slots(c);
                         return kk + g_lend_keep <= xcache.slots() && kk * 100 <= kAutoLendPct * xcache.slots();
                     },
-                    [&](int64_t c, uint64_t& bytes, int64_t& slots) {
-                        slots = lend_slots(c);
-                        bytes = bytes_from_slots(slots);
-                    },
+                    [&](int64_t c) { return bytes_from_slots(lend_slots(c)); },
                     [&](int64_t) { return strata::prefill::Prefill::ring_cap_for(4096); },
                     [&] { int64_t c2 = chunk_in; (void) plan_lend(c2); }, n_batched);
                 if (chunk != vram_chunk) {
                     // the whole prompt fits today's chunk: one pass, keep it (the plan's ring state goes back with it)
-                    if (request_chunk(n_batched, std::numeric_limits<int64_t>::max() / 2) <= vram_chunk) {
+                    if (strata::prefill::equal_cut::today_chunk(n_batched, std::numeric_limits<int64_t>::max() / 2) <= vram_chunk) {
                         chunk = vram_chunk;
                         int64_t c2 = chunk_in;
                         (void) plan_lend(c2);
                     } else {
-#if defined(STRATA_PREFILL_FUSED) && !defined(STRATA_PREFILL_MMQ)
-                        chunk = std::min(vram_chunk, planned_chunk(n_batched, vram_chunk, chunk, false));   // equal chunks, no tail
-#else
                         chunk = std::min(vram_chunk, planned_chunk(n_batched, vram_chunk, chunk));   // equal chunks, no tail
-#endif
                     }
                     k = lend_slots(chunk);
                 }
@@ -25333,7 +25107,7 @@ int main(int argc, char** argv) {
                 if (!o.prefill_auto) o.prefill_chunk = chunk;
             }
             if (o.prefill_auto) {
-                o.prefill_chunk = k > 0 ? chunk : request_chunk(n_batched, 1024);
+                o.prefill_chunk = k > 0 ? chunk : strata::prefill::equal_cut::today_chunk(n_batched, 1024);
                 std::fprintf(stderr, "strata generate: prompt chunk auto: %lld tokens\n", (long long) o.prefill_chunk);
             } else if (chunk != o.prefill_chunk) {
                 k = 0;                                 // a fixed chunk that does not fit: its own buffers, as before
@@ -26511,15 +26285,12 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata generate: ran out of context at position %lld\n", (long long) p);
                 return 2;
             }
-            window[0] = x;
-            for (int i = 1; i < T; ++i) {
-                const size_t at = produced.size() - 1 + (size_t) i;
-                int32_t d = from_sfx ? sbuf[(size_t) i - 1] : draft_on ? drafts[(size_t) i - 1]
-                                                    : at < oracle.size() ? (int32_t) oracle[at] : 0;
-                if (i >= T_mtp) d = cbuf[(size_t) (i - T_mtp)];
-                if (o.spec_corrupt > 0 && (++corrupt_counter % o.spec_corrupt) == 0) d = (d + 1) % (int32_t) n_vocab;
-                window[(size_t) i] = d;
-            }
+            const strata::program::VerifyWindow verify_window{window.data(), T};
+            if (from_sfx || draft_on)
+                verify_window.prepare(x, from_sfx ? sbuf.data() : drafts.data(), chain_n, cbuf.data());
+            else
+                verify_window.prepare_oracle(x, oracle, produced.size());
+            verify_window.corrupt(o.spec_corrupt, corrupt_counter, (int32_t) n_vocab);
             drive.d.layers = 0;
             drive.d.experts = 0;
             drive.d.failed = false;
@@ -26608,8 +26379,7 @@ int main(int argc, char** argv) {
                     outv[(size_t) i] = (int32_t) follow[k0 + (size_t) i];
                 }
             }
-            int a = 0;
-            while (a < T - 1 && window[(size_t) a + 1] == outv[(size_t) a]) ++a;
+            const int a = verify_window.accepted(outv.data());
             const bool initial_round = first_window;   // a single-row window: no proposal to learn from
             if (first_window) {
                 first_window = false;

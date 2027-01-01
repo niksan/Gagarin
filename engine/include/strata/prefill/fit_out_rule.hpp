@@ -1,4 +1,4 @@
-// include/strata/prefill/fit_out_rule.hpp - which tail the serve auto chunk scan counts in a build without MMQ (no GPU needed to check).
+// Auto-chunk selection, ring budgets and the tail counted by the serve scan without MMQ.
 //
 // The scan (generate.cpp, the serve prompt path) takes the largest chunk on the 256-token grid whose loan of expert-cache slots
 // keeps the 128-slot floor and at most kAutoLendPct % of the cache, with the ring at its full byte budget.  It counts every layout
@@ -9,12 +9,13 @@
 // what those layouts really carve: tail 0.  On an RTX 5070 12 GB (Q2_0 plain pack) that moves the auto chunk from 9,216 to an
 // expected 10,240 tokens, where the build with MMQ takes 9,984; at equal chunks the two builds read level (1.001-1.002).
 //
-// Today's count stays wherever a layout with a short tail can still be carved at the scan's chunk: a build with MMQ (this header
-// is not used there), --prefill N, a layer split, a peer card, more than one slot, a head alias, STRATA_PREFILL_TAIL_LOAN=0,
+// Today's count stays wherever a layout with a short tail can still be carved at the scan's chunk: a build with MMQ,
+// --prefill N, a layer split, a peer card, more than one slot, a head alias, STRATA_PREFILL_TAIL_LOAN=0,
 // STRATA_PREFILL_EQUAL=0, a chunk that is not a fused layout, the small-card prompt path (decided on today's count, so no card
 // changes path), and the host-aware plan (#2824), whose own chunk is planned on today's count.
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 
 namespace strata::prefill::fit_out {
@@ -66,7 +67,7 @@ constexpr bool loan_fits(int64_t k, int64_t slots, int64_t keep, int64_t pct, bo
     return k > 0 && k + keep <= slots && !(cap && k * 100 > pct * slots);
 }
 
-/// The scan's bisection on the 256-token grid (generate.cpp biggest_chunk): the largest multiple of 256 up to `ceiling` that
+/// The scan's bisection on the 256-token grid: the largest multiple of 256 up to `ceiling` that
 /// `ok` accepts, for an `ok` monotone in the chunk.
 template <class Ok>
 constexpr int64_t biggest_chunk(int64_t ceiling, Ok&& ok) {
@@ -77,6 +78,50 @@ constexpr int64_t biggest_chunk(int64_t ceiling, Ok&& ok) {
         if (ok(mid * 256)) { best = mid * 256; lo = mid + 1; } else hi = mid - 1;
     }
     return best;
+}
+
+// Both the resident RAM copy and the serve layout must use the same
+// boundary between the default ring and the byte-budgeted ring.
+struct ChunkLimits {
+    int64_t auto_max, max_context, cap;
+
+    constexpr bool allows(int64_t chunk) const {
+        if (chunk > 8192 && (chunk > auto_max || chunk > max_context)) return false;
+        return cap <= 0 || chunk <= cap;
+    }
+
+    template <class Fits>
+    int64_t default_ring_chunk(Fits fits) const {
+        static constexpr int64_t sizes[] = {32768, 16384, 8192, 6144, 4096, 3072, 2048, 1024, 512, 256};
+        for (const int64_t c : sizes)
+            if (allows(c) && fits(c)) return c;
+        return 0;
+    }
+};
+
+// A cache slot can hold a smaller blob than a streamed ring slot. Price
+// both in bytes, saturating at zero when the chunk alone uses the budget.
+constexpr int64_t ring_room(uint64_t available, uint64_t nonring, uint64_t max_blob, int64_t cap) {
+    return std::min(cap, (int64_t) ((available - std::min(available, nonring)) / max_blob));
+}
+
+// Pick the largest chunk with a full ring. Only a reduced ring cap can
+// fall back to a scan at the staging floor. Set the budget before pricing
+// each layout so STRATA_PREFILL_RING can still override the proposed size.
+// The caller restores the winning budget after all its scans.
+template <class Ring, class Room, class Fits>
+int64_t scan_ring(int64_t ceiling, int64_t cap, Room room_for, Fits fits) {
+    auto probe = [&](int64_t floor) {
+        return biggest_chunk(ceiling, [&](int64_t chunk) {
+            const int64_t room = room_for(chunk);
+            if (room < floor) return false;
+            Ring::set_ring_budget((int) room, 0);
+            return fits(chunk);
+        });
+    };
+    const int64_t full = probe(cap);
+    if (full == 0 && cap < Ring::ring_default_slots()) return probe(16);
+    return full;
 }
 
 }  // namespace strata::prefill::fit_out

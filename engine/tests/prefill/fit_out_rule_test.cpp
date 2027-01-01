@@ -32,7 +32,35 @@ static fo::ScanCase one_gpu_case() {
     return c;
 }
 
+struct TestRing {
+    static inline int slots = 0;
+    static void set_ring_budget(int n, int64_t) { slots = n; }
+    static int64_t ring_default_slots() { return 64; }
+};
+
+static void check_scan() {
+    const auto fits = [](int64_t) { return true; };
+    const fo::ChunkLimits bare{8192, 4096, 0}, large{32768, 16384, 0}, capped{32768, 32768, 5500};
+    CHECK(bare.default_ring_chunk(fits) == 8192);
+    CHECK(large.default_ring_chunk(fits) == 16384);
+    CHECK(capped.default_ring_chunk(fits) == 4096);
+    CHECK(capped.default_ring_chunk([](int64_t c) { return c < 256; }) == 0);
+    CHECK(fo::ring_room(99, 100, 8, 16) == 0);
+    CHECK(fo::ring_room(227, 100, 8, 16) == 15);
+    CHECK(fo::ring_room(229, 100, 8, 16) == 16);
+
+    // A reduced ring can fall back to the staging floor. A default-sized
+    // ring cannot. A budget must be installed before each layout is priced.
+    auto room = [](int64_t c) { return (4096 - c) / 128; };
+    auto prices_current = [&](int64_t c) { return TestRing::slots == room(c); };
+    CHECK(fo::scan_ring<TestRing>(4096, 24, room, prices_current) == 1024);
+    CHECK(fo::scan_ring<TestRing>(4096, 32, room, prices_current) == 2048);
+    CHECK(fo::scan_ring<TestRing>(4096, 64, room, prices_current) == 0);
+    CHECK(fo::scan_ring<TestRing>(255, 24, room, prices_current) == 0);
+}
+
 int main() {
+    check_scan();
     // the model reproduces the measured loans and today's chunk
     CHECK(loan(9984, -1) == 3572);
     CHECK(loan(9984, 0) == 3391);

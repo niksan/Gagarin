@@ -20,7 +20,40 @@ static std::vector<Option> issue_options(int64_t full_ring) {
     return v;
 }
 
+struct TestRing {
+    static inline int slots = 96;
+    static void set_ring_budget(int n, int64_t) { slots = n; }
+    static int64_t ring_slots_for(int64_t c) { return c == 512 ? 16 : slots; }
+};
+
+static void check_placement() {
+    constexpr uint64_t mib = 1ull << 20;
+    CHECK(page_cache_bytes(1200 * mib, false) == 0);
+    CHECK(page_cache_bytes(1200 * mib + 1, false) == 1);
+    CHECK(page_cache_bytes(2048 * mib, true) == 0);
+    const auto split = placement(1000, 502, 5, 350, 2, true);
+    CHECK(split.kept_bytes == 200);  // two slots at the truncated average
+    CHECK(split.tier.file_tier == 348 && split.tier.extra_file == 350 * mib);
+    CHECK(placement(1000, 500, 5, 0, -1, false).kept_bytes == 0);
+    CHECK(placement(1000, 500, 0, 700, 1, false).tier.file_tier == 0);
+    CHECK(placement(1000, 500, 5, 50, 1, false).tier.file_tier == 500);
+
+    // Price the original ring before any trial, reject the full ring at
+    // 1024, and fold duplicate sizes at 512 where the ring is overridden.
+    const auto opts = candidates<TestRing>(1024, split.kept_bytes,
+        [](int64_t c) { return c != 1024 || TestRing::slots < 64; },
+        [](int64_t c) { return (uint64_t) (c / 4 + TestRing::ring_slots_for(c)); },
+        [](int64_t c) { return c == 768 ? 32 : 64; });
+    CHECK(opts.size() == 6);
+    if (opts.size() != 6) return;
+    CHECK(opts[0].chunk == 1024 && opts[0].ring == 96 && opts[0].lend_bytes == 352 && opts[0].lend_kept == 200);
+    CHECK(opts[1].ring == 32 && opts[2].ring == 16);
+    CHECK(opts[3].chunk == 768 && opts[3].ring == 32 && opts[4].ring == 16);
+    CHECK(opts[5].chunk == 512 && opts[5].ring == 16 && opts[5].lend_kept == 144);
+}
+
 int main() {
+    check_placement();
     // #2824: 2x RTX 3060, 32 GB, IQ2_XS: the experts total 33.0 GiB, the GPU caches 13.84, the RAM copy 12.0 of the rest
     Host h;
     h.page_cache = gib(14.5);

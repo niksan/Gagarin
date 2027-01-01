@@ -17,8 +17,8 @@
 // 2x RTX 3060 / 32 GB / IQ2_XS read 28-45 GB for one 29K prompt at 8192-token chunks (file set 15.1 GiB against a
 // 14.5 GiB page cache) and 0.9-1.4 GB at 4096 (11.6 GiB).
 //
-// This is the pure model (no engine, no GPU) so it can be tested on the CPU.  The engine builds the Options (a chunk x
-// ring grid, each with the bytes it lends and the bytes of those the RAM copy keeps) and `choose` returns the one with
+// This is the pure model (no engine, no GPU) so it can be tested on the CPU.  The engine supplies the layout costs for a
+// chunk x ring grid. Each option counts the bytes it lends and those the RAM copy keeps. `choose` returns the one with
 // the least predicted prompt time; a FlexGen-style joint choice of placement (what is lent) and I/O schedule (how many
 // passes over the file set): when the set can never fit, f is ~1 for every option and the fewest passes (the biggest
 // chunk) wins, so nothing is "rejected" and nothing is shrunk blindly.
@@ -46,6 +46,27 @@ struct Tier {
     uint64_t extra_file = 0;     ///< other file pages a prompt touches (PLE rows)
 };
 
+// The RAM copy can overlap the GPU cache where it keeps the experts
+// displaced during prefill. Count the overlap only once in the file tier.
+struct Placement {
+    Tier tier;
+    uint64_t kept_bytes;
+};
+
+inline Placement placement(uint64_t total, uint64_t gpu_bytes, int64_t gpu_slots,
+                           uint64_t ram_copy, int64_t kept_slots, bool has_ple) {
+    const uint64_t slot_avg = gpu_slots > 0 ? gpu_bytes / (uint64_t) gpu_slots : 0;
+    const uint64_t kept_bytes = (uint64_t) std::max<int64_t>(0, kept_slots) * slot_avg;
+    const uint64_t outside = ram_copy > kept_bytes ? ram_copy - kept_bytes : 0;
+    const uint64_t file = total > gpu_bytes + outside ? total - gpu_bytes - outside : 0;
+    return {{total, gpu_bytes, file, has_ple ? 350ull << 20 : 0}, kept_bytes};
+}
+
+inline uint64_t page_cache_bytes(uint64_t available, bool unbuffered) {
+    constexpr uint64_t slack = 1200ull << 20;  // MemAvailable overstates the useful cache (#2824)
+    return !unbuffered && available > slack ? available - slack : 0;
+}
+
 struct Option {
     int64_t chunk = 0;
     int64_t ring = 0;            ///< the ring slots the prompt path will really lay out
@@ -53,6 +74,38 @@ struct Option {
     uint64_t lend_bytes = 0;     ///< cache bytes the loan displaces
     uint64_t lend_kept = 0;      ///< ...of which the RAM copy keeps a copy
 };
+
+// The caller restores the VRAM pick first and applies the winner afterwards.
+// Record the actual ring size after overrides. The first entry is the
+// baseline, even when the device would decline a fresh loan of that size.
+template <class Ring, class Fits, class LoanBytes, class FullRing>
+std::vector<Option> candidates(int64_t chunk, uint64_t kept_bytes, const Fits& fits,
+                               const LoanBytes& loan_bytes, const FullRing& full_ring) {
+    std::vector<Option> options;
+    auto record = [&](int64_t c) {
+        Option opt;
+        opt.chunk = c;
+        opt.ring = Ring::ring_slots_for(c);
+        opt.ring_full = full_ring(c);
+        opt.lend_bytes = loan_bytes(c);
+        opt.lend_kept = std::min(opt.lend_bytes, kept_bytes);
+        for (const Option& seen : options)
+            if (seen.chunk == c && seen.ring == opt.ring) return;
+        options.push_back(opt);
+    };
+    auto probe = [&](int64_t c, int ring) {
+        Ring::set_ring_budget(ring, 0);
+        if (fits(c)) record(c);
+    };
+    record(chunk);
+    for (int64_t c = chunk; c >= 512; c -= 256) {
+        const int64_t full = full_ring(c);
+        probe(c, (int) full);
+        if (full > 32) probe(c, (int) (full / 2));
+        if (full > 16) probe(c, 16);
+    }
+    return options;
+}
 
 struct Cost {
     Option opt;
