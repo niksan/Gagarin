@@ -38,6 +38,8 @@ python -m pip install -r terminal/requirements.txt tokenizers==0.22.2 huggingfac
 
 На одной карте запускайте модели по очереди. Перед переключением остановите сервер через Ctrl+C. Команды ниже выполняются из корня проекта в активированном окружении.
 
+Две первые команды запускают локальные CUDA-сборки. В разделе [«Модели в терминале»](#модели-в-терминале) есть также Qwen3.8, Swift, Coder, Qwen3.6, Ornith, Hy4, Inkling и Ling.
+
 <details>
 <summary><img src="docs/media/models/meta.svg" width="22" alt="" align="middle"> &nbsp;<b>Meta Muse Glimmer 1.5 30B</b> · IQ3_S · 512K</summary>
 
@@ -96,6 +98,118 @@ python terminal/tools/iq_pack.py --gguf models/qwen4/trunk40.gguf \
 Для готовой модели передайте свой файл через `--config`. Используйте trunk и pack от одной и той же версии весов. По умолчанию профиль читается из `~/.config/gagarin/qwen4.json`.
 
 </details>
+
+### Модели в терминале
+
+Для этих моделей в репозитории есть [CLI Strata](docs/TERMINAL_LAUNCH.md). Примеры показывают план без загрузки весов. Для установки и запуска выбранной модели замените `--plan` на `--yes --no-tui`. Команда может скачать компоненты Strata и веса. Сначала проверьте требования к памяти и диску. Примеры планов проверены без сети. Полный инференс на этой машине проверен только для Muse и Qwen4.
+
+<details>
+<summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen3.8-Flash-Next</b> · 125B-A6B</summary>
+
+[О модели](docs/MODELS.md#qwen38-flash-next) · Два шарда GGUF, включая таблицу n-gram на SSD. В каталоге также есть сборки Unsloth, Gyro и NVFP4.
+
+```bash
+python terminal/strata.py launch --plan --family qwen --model Q2_0
+```
+
+Другие сборки Flash-Next выбираются отдельными параметрами.
+
+```bash
+python terminal/strata.py launch --plan --family unsloth --model UD-IQ4_XS
+python terminal/strata.py launch --plan --family gyro --model Gyro-S
+python terminal/strata.py launch --plan --family nvfp4 --model NVFP4
+```
+
+Для NVFP4 нужна видеокарта NVIDIA. [OrcaRouter IQ3_XXS](docs/ORCA.md) требует ручной конвертации.
+
+</details>
+
+<details>
+<summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Swift 1.5</b> · UkisAI</summary>
+
+[О модели](docs/MODELS.md#swift-15) · Дообученная Flash-Next. Собственные веса и проектор изображений.
+
+```bash
+python terminal/strata.py launch --plan --family swift --model IQ2_XS
+```
+
+</details>
+
+<details>
+<summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Flash-Next Coder</b> · ISTA-DASLab</summary>
+
+[О модели](docs/MODELS.md#coder) · 256 из 512 экспертов на слой. Ориентир — 32 ГБ системной памяти.
+
+```bash
+python terminal/strata.py launch --plan --family coder --model IQ1_M
+```
+
+</details>
+
+<details>
+<summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen3.6-35B-A3B</b></summary>
+
+[О модели](docs/QWEN36.md) · GGUF Unsloth со встроенным MTP, гибридное выполнение на GPU и CPU.
+
+```bash
+python terminal/strata.py launch --plan --family qwen36 --model UD-Q4_K_XL
+```
+
+</details>
+
+<details>
+<summary><b>Ornith-1.5-35B-A3B</b></summary>
+
+[О модели](docs/MODELS.md#ornith-15-35b-a3b) · GGUF Ornith AI с MTP для той же архитектуры.
+
+```bash
+python terminal/strata.py launch --plan --family ornith --model Q4_K_M
+```
+
+</details>
+
+<details>
+<summary><img src="docs/media/models/hunyuan.svg" width="22" alt="" align="middle"> &nbsp;<b>Tencent Hy4-Flash</b> · 220B-A12B</summary>
+
+[О модели](docs/MODELS.md#tencent-hy4-flash) · Отдельный движок `strata-hy4` и шард Engram 67,6 ГБ. Для [GGUF](docs/hy4-flash/README.md) передайте `--model-path` и первый из двух шардов.
+
+```bash
+python terminal/strata.py launch --plan --family hy4-flash --model SQ-64
+```
+
+Для локального GGUF AngelSlim укажите первый шард.
+
+```bash
+python terminal/strata.py launch --plan --family hy4-flash --model-path /path/to/first.gguf
+```
+
+</details>
+
+<details>
+<summary><picture><source media="(prefers-color-scheme: dark)" srcset="docs/media/models/thinking-machines-white.png"><img src="docs/media/models/thinking-machines.png" width="22" alt="" align="middle"></picture> &nbsp;<b>Thinking Machines Inkling-2-Mini</b> · 26,4B-A3,4B</summary>
+
+[О модели](docs/MODELS.md#inkling-2-mini) · `strata-inkling`, нативный формат SQ или совместимый GGUF. Доступен DFlash-2.
+
+```bash
+python terminal/strata.py launch --plan --family inkling-2-mini --model SQ-15
+```
+
+</details>
+
+<details>
+<summary><b>inclusionAI Ling-3.2-Air</b> · 104B-A7,4B</summary>
+
+[О модели](terminal/strata_control/ling32_family.py) · `strata-ling32`, основной файл 86,85 ГБ и отдельные файлы для MTP и изображений.
+
+```bash
+python terminal/strata.py launch --plan --family ling-3.2-air --model SQ-96
+```
+
+</details>
+
+### Генерация изображений
+
+[Qwen-Image-2.1-Turbo](docs/IMAGES.md) использует внешнюю программу `sd-cli` из stable-diffusion.cpp. Для генерации изображений доступен отдельный метод `POST /v1/images/generations`. Для чтения изображений в чате он не нужен.
 
 ## API
 
