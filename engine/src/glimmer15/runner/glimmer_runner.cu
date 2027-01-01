@@ -17,6 +17,8 @@
 #include "sampling.cuh"
 #include "tree.cuh"
 #include "prefix.hpp"
+#include "schedule.hpp"
+#include "memory_plan.hpp"
 #include <iostream>
 #include <cstring>
 #include <algorithm>
@@ -1187,11 +1189,11 @@ struct Session {
         if(first){
             // Mirror free prefill, including the final wide block on aligned
             // prompts. Causal shadow rows beyond prompt are never committed.
-            int chunks=(prompt-1)/width,last=prompt-chunks*width;
-            int pad=last>64&&last<128&&prompt+128-last<=std::min({d::W,r.allocation,int(ids.size())})
-                    &&env("GLIMMER_PP_PAD",1)?128-last:0;
-            int tail=last==width||pad?0:(last-1)/16;
-            last-=16*tail;
+            const int chunks=(prompt-1)/width,remaining=prompt-chunks*width;
+            const bool pad128=PrefillTail::can_pad(prompt,remaining,std::min({d::W,r.allocation,int(ids.size())}))
+                              &&env("GLIMMER_PP_PAD",1);
+            const auto passes=PrefillTail::make(prompt,remaining,width,pad128,0);
+            const int tail=passes.tail,last=passes.last,pad=passes.pad;
             if(chunks)each([&](Rank& a){a.capture(a.early,[&]{a.prefill(width,false,false);});});
             for(int i=0;i<chunks+tail;i++)
                 each([&](Rank& a){CU((i<chunks?a.early:a.pre)->replay(a.stream));});
@@ -1270,26 +1272,20 @@ struct Session {
         if(adaptive_prefill&&!adaptive)batch=std::min(batch,256);
         const auto plan=glimmer::PrefillPlan::make(suffix,batch,adaptive,cached,extended&&retain);
         batch=plan.width;
-        int chunks=plan.chunks,last=plan.last;
+        const int chunks=plan.chunks;
         const int bulk=chunks+plan.halves;
         const int checkpoint_width=adaptive?std::min(batch,256):batch;
-        // Pack a short ragged tail into one causal 128-row block. Never
-        // overwrite a live draft-ring slot by speculatively padding it.
-        int pad=batch>128&&last>64&&last<128&&p+128-last<=std::min(d::W,ranks[0]->allocation)
-                &&env("GLIMMER_PP_PAD",1)?128-last:0;
+        const bool pad128=batch>128&&PrefillTail::can_pad(p,plan.last,std::min(d::W,ranks[0]->allocation))&&env("GLIMMER_PP_PAD",1);
         const int wide_tail=fast_prefill && resident && !options->image_rows &&
                 !directed && !ranks[0]->sim && ranks[0]->head.l.ggml && !ranks[0]->w.packed
-            ? glimmer::PrefixIndex::tail_width(p,last,batch,ranks[0]->allocation,extended&&retain,mesh.nr==1)
+            ? glimmer::PrefixIndex::tail_width(p,plan.last,batch,ranks[0]->allocation,extended&&retain,mesh.nr==1)
             : 0;
-        if(wide_tail)pad=wide_tail-last;
-        // The last shadow pass shares the decode bucket. After an unaligned
-        // cache hit even standard 128-row padding can cross its boundary.
-        const int required_end=p+std::max(16,pad);
-        int tail=last==batch||pad||wide_tail?0:(last-1)/16;
-        last-=16*tail;
-        int early=(!resident&&!serial&&!getenv("GLIMMER_AUDIT")&&!env("GLIMMER_NO_DRAFT_SKIP",0))?std::max(0,(p-d::W)/batch):0;
+        const auto passes=PrefillTail::make(p,plan.last,batch,pad128,wide_tail);
+        const int tail=passes.tail,last=passes.last,pad=passes.pad,required_end=passes.required_end;
+        const bool skip_offline=!resident&&!serial&&!getenv("GLIMMER_AUDIT")&&!env("GLIMMER_NO_DRAFT_SKIP",0);
         const bool prune=extended&&resident&&drafts&&!serial&&!env("GLIMMER_NO_DRAFT_SKIP",0);
-        if(prune)early=std::max(0,(suffix-d::W)/batch);
+        const auto draft_schedule=DraftSchedule::make(p,cached,batch,d::W,skip_offline,prune,retain,recent);
+        const int early=draft_schedule.early;
         int draft_skipped=0;
         // The session owns this request. Temporarily append padding in
         // place, then keep the unpadded IDs for reuse without a full copy.
@@ -1323,12 +1319,7 @@ struct Session {
         bool short_kv=compact_limit && required_end<=compact_limit;
         int limit=short_kv?std::min(max_limit,compact_limit):max_limit;
         auto bucket=[&](int need){
-            if(!graph||directed||!env("GLIMMER_BUCKETS",1))return limit;
-            // Keep the existing 16K-response graph sizes until we actually outgrow them.
-            // Avoid scheduling a full-window grid for every short completion.
-            int reach=std::min(limit,p+16384+16);
-            while(reach<need && reach<limit) reach=std::min(limit,reach*2);
-            return std::min(limit,need<=512?512:need<=1024?1024:need<=2048?2048:reach);
+            return GraphSchedule::decode(p,need,limit,graph&&!directed&&env("GLIMMER_BUCKETS",1));
         };
         int live=bucket(required_end);
         auto capture_decode=[&](Rank& r){
@@ -1344,13 +1335,7 @@ struct Session {
         // Empty splits still cost a CTA each. Follow a long prompt with a
         // growing grid instead of launching the final one for every chunk.
         const bool grow=(extended||ranks[0]->head.l.ggml)&&graph&&limit>8192;
-        auto level=[&](int need){
-            if(!grow)return limit;
-            int k=8192;
-            while(k<need)k+=k/2;
-            return std::min(limit,k);
-        };
-        int reach=level(cached+(chunks?batch:0)+16);
+        int reach=GraphSchedule::prefill(cached+(chunks?batch:0)+16,limit,grow);
         auto capture_prompt=[&](Rank& r,int from){
             r.cfg.bucket=reach;
             r.engine=std::make_unique<t::Engine>(r.cfg,r.w,r);
@@ -1407,12 +1392,11 @@ struct Session {
             const int width=i<chunks?batch:i<bulk?256:16;
             int need=processed+width;
             if(grow&&need>reach){
-                reach=level(need);
+                reach=GraphSchedule::prefill(need,limit,grow);
                 sync();
                 each([&](Rank& r){capture_prompt(r,i);});
             }
-            const bool needed_for_history=recent&&retain&&p-need<d::W+9*512+batch;
-            const bool skip=!needed_for_history&&i<chunks&&i<early&&(!prune||checkpoints.skip_draft(need,p,batch,d::W,retain));
+            const bool skip=draft_schedule.skip(i,chunks,need);
             if(skip)draft_skipped+=batch;
             each([&](Rank& r){
                 if(i>=chunks&&i<bulk)r.prefill(256,false,true);
@@ -1631,7 +1615,6 @@ void fit_memory(const Weights& wt,const Weights& dr,int devices,int capacity,con
         CU(cudaMemGetInfo(&available,&total));
         budget=available/1048576.;
     }
-    const double usable=budget*.96;
     double weights=0;
     for(auto* w:{&wt,&dr}){
         for(auto& [name,m]:w->matrices()){
@@ -1643,31 +1626,23 @@ void fit_memory(const Weights& wt,const Weights& dr,int devices,int capacity,con
         }
         for(auto& [name,t]:w->views())weights+=double(t.bytes)*devices;
     }
-    const bool draft=!dr.matrices().empty(),forced=getenv("GLIMMER_KV")&&string(getenv("GLIMMER_KV"))!="auto";
-    auto need=[&](bool wide,int batch){
-        double kv=double(capacity)*(wide?6968:5512)+39.*t::ring8*536;
-        double rows=double(batch)*(2.*(2*H+3*I+2*4096+2*256+5*H)+(draft?10.*H:0)+(devices>1?8.*H:0));
-        double fixed=(24+48+16+14)*1048576.+(draft?48.*1048576:0);
-        // Allow for the lazy single-GPU sampler and CUB scratch storage.
-        if(sampled_draft)fixed+=80.*1048576;
-        return ((weights+kv)/devices+rows+fixed)/1048576+(draft?755:685);
-    };
+    const MemoryPlan memory{weights,devices,capacity,H,I,t::ring8,!dr.matrices().empty(),sampled_draft};
+    const char* kv=getenv("GLIMMER_KV");
+    const auto type=!kv||string(kv)=="auto"?MemoryPlan::KV::automatic:
+                    string(kv)=="int8"?MemoryPlan::KV::int8:MemoryPlan::KV::q4;
     // The chosen width must match the allocation. A pre-existing
     // GLIMMER_PREFILL used to override the plan after the fit check.
     int fixed=env("GLIMMER_PREFILL",0);
     require(!getenv("GLIMMER_PREFILL")||PrefillPlan::valid_width(fixed),"invalid prefill width");
-    for(int batch:{512,256,128,64,16})for(bool wide:{true,false}){
-        if(fixed?batch!=fixed:batch<128)continue;
-        if(forced&&wide!=(string(getenv("GLIMMER_KV"))=="int8"))continue;
-        if(need(wide,batch)>usable)continue;
-        setenv("GLIMMER_KV",wide?"int8":"q4",1);
-        setenv("GLIMMER_PREFILL",std::to_string(batch).c_str(),0);
-        cerr<<"vram budget "<<int(budget)<<" MiB: context "<<capacity<<", global KV "<<(wide?"int8":"q4")
-            <<", prefill "<<batch<<", estimated "<<int(need(wide,batch))<<" MiB\n";
+    const auto fit=memory.choose(budget,fixed,type);
+    if(fit.fits){
+        setenv("GLIMMER_KV",fit.wide?"int8":"q4",1);
+        setenv("GLIMMER_PREFILL",std::to_string(fit.batch).c_str(),0);
+        cerr<<"vram budget "<<int(budget)<<" MiB: context "<<capacity<<", global KV "<<(fit.wide?"int8":"q4")
+            <<", prefill "<<fit.batch<<", estimated "<<int(fit.mib)<<" MiB\n";
         return;
     }
-    bool wide=forced&&string(getenv("GLIMMER_KV"))=="int8";
-    throw std::runtime_error("needs about "+std::to_string(int(need(wide,fixed?fixed:128)))+" MiB per GPU for context "+
+    throw std::runtime_error("needs about "+std::to_string(int(fit.mib))+" MiB per GPU for context "+
                              std::to_string(capacity)+", lower --max-ctx or use a smaller quantization");
 }
 #endif
