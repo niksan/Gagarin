@@ -36,43 +36,13 @@ python -m pip install -r terminal/requirements.txt tokenizers==0.22.2 huggingfac
 
 ## Модели
 
-Раскройте нужную модель, чтобы выбрать веса и скопировать команды. Для Muse и Qwen4 есть запуск через `./gagarin`. При смене модели на одной карте остановите предыдущий сервер через Ctrl+C.
+Раскройте раздел, чтобы скачать веса и запустить модель. Перед сменой модели на одной видеокарте остановите сервер сочетанием Ctrl+C.
 
-Для остальных языковых моделей доступен [CLI Strata](docs/TERMINAL_LAUNCH.md). Команды с `--plan` проверены без сети. Сверьте требования к памяти и диску, затем замените `--plan` на `--yes --no-tui`, чтобы скачать компоненты и запустить модель. Полный инференс проверен на Muse и Qwen4.
-
-<details><summary><img src="docs/media/models/meta.svg" width="22" alt="" align="middle"> &nbsp;<b>Meta Muse Glimmer 1.5 30B</b></summary>
-
-**[Веса](https://huggingface.co/alesha-pro/Muse-Glimmer-1.5-30B-Uncensored-Strata)** · [Условия использования](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) · [Память и контекст](docs/muse-3090/guide.ru.md#память)
-
-Соберите движок для SM86.
-
-```bash
-cmake -S engine/src/glimmer15 -B build/muse -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_CUDA_ARCHITECTURES=86 -DGLIMMER_GGUF=ON
-cmake --build build/muse --target runner -j3
-```
-
-Для текстового чата скачайте целевую модель, драфтер и токенизатор (около 15,1 ГБ). Если оба GGUF и папка токенизатора `packed-int4/` уже лежат рядом, пропустите загрузку и передайте их общий каталог через `--model-dir`.
-
-```bash
-hf download alesha-pro/Muse-Glimmer-1.5-30B-Uncensored-Strata \
-  "gsq-rco-gguf/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf" \
-  "gsq-rco-gguf/dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf" \
-  packed-int4/tokenizer.json packed-int4/tokenizer_config.json \
-  packed-int4/chat_template.jinja packed-int4/config.json \
-  packed-int4/processor_config.json --local-dir models/muse
-ln -s ../packed-int4 models/muse/gsq-rco-gguf/packed-int4
-./gagarin muse --model-dir models/muse/gsq-rco-gguf
-```
-
-Каталог по умолчанию — `~/.local/share/gagarin/muse`. Для окна 128K добавьте `--max-ctx 131072`. Для [обработки изображений на CPU](engine/src/glimmer15/runner/README.md) нужны дополнительные веса и пакеты Python.
-
-</details>
 <details><summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen4-35B-A3B</b></summary>
 
-**[Веса GSQ-RCO](https://huggingface.co/alesha-pro/Qwen4-35B-A3B-GSQ-RCO-Uncensored-GGUF)** · [Unsloth Dynamic](https://huggingface.co/alesha-pro/Qwen4-35B-A3B-Uncensored-GGUF) · [Профиль сервера](docs/gagarin/qwen4.json)
+[ISTA-DASLab · GSQ-RCO](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) · [Unsloth · Dynamic](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) · [Профиль сервера](docs/gagarin/qwen4.json)
 
-Соберите движок Qwen4. Для совместимости исполняемый файл сохранил имя `strata`. В примере для IQ3_S загрузка занимает около 28,4 ГБ, подготовленные файлы — ещё около 18 ГБ.
+Соберите движок Qwen4. Для совместимости исполняемый файл сохранил имя `strata`. В примере используется комплект [alesha-pro](https://huggingface.co/alesha-pro/Qwen4-35B-A3B-GSQ-RCO-Uncensored-GGUF) с квантом IQ3_S от ISTA-DASLab, таблицей IQ4_NL, готовым драфтером [RadixArk DFlash-2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) и профилем экспертов. Загрузка занимает около 28,4 ГБ, подготовленные файлы — ещё около 18 ГБ.
 
 ```bash
 cmake -S engine -B build/qwen4 -DCMAKE_BUILD_TYPE=Release \
@@ -81,6 +51,7 @@ cmake -S engine -B build/qwen4 -DCMAKE_BUILD_TYPE=Release \
 cmake --build build/qwen4 --target strata -j3
 
 hf download alesha-pro/Qwen4-35B-A3B-GSQ-RCO-Uncensored-GGUF \
+  --revision 029c75da9a01cdffd7fe3146d24bc28c05737813 \
   Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf \
   ngram/Qwen4-35B-A3B-ngram-IQ4_NL.gguf \
   dflash2-q4_0-sel4.pack expert-profile-40x256.bin --local-dir models/qwen4
@@ -95,119 +66,34 @@ python terminal/tools/iq_pack.py --gguf models/qwen4/trunk40.gguf \
 Для готовой модели передайте свой файл через `--config`. Используйте trunk и pack от одной и той же версии весов. По умолчанию профиль читается из `~/.config/gagarin/qwen4.json`.
 
 </details>
-<details><summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen3.8-Flash-Next 125B-A6B</b></summary>
 
-**[О модели](docs/MODELS.md#qwen38-flash-next)** · [Веса](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF)
+<details><summary><img src="docs/media/models/meta.svg" width="22" alt="" align="middle"> &nbsp;<b>Meta Muse Glimmer 1.5 30B</b></summary>
 
-Два шарда GGUF, включая таблицу n-gram на SSD. В каталоге также есть сборки Unsloth, Gyro и NVFP4.
+[ISTA-DASLab · GSQ-RCO](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF) · [Условия использования](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) · [Память и контекст](docs/muse-3090/guide.ru.md#память)
 
-```bash
-python terminal/strata.py launch --plan --family qwen --model Q2_0
-```
-
-Другие сборки Flash-Next выбираются отдельными параметрами.
+Соберите движок для SM86.
 
 ```bash
-python terminal/strata.py launch --plan --family unsloth --model UD-IQ4_XS
-python terminal/strata.py launch --plan --family gyro --model Gyro-S
-python terminal/strata.py launch --plan --family nvfp4 --model NVFP4
+cmake -S engine/src/glimmer15 -B build/muse -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_CUDA_ARCHITECTURES=86 -DGLIMMER_GGUF=ON
+cmake --build build/muse --target runner -j3
 ```
 
-Для NVFP4 нужна видеокарта NVIDIA. [OrcaRouter IQ3_XXS](docs/ORCA.md) требует ручной конвертации.
-
-</details>
-<details><summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>UkisAI Swift 1.5</b></summary>
-
-**[О модели](docs/MODELS.md#swift-15)** · [Веса](https://huggingface.co/ukisai/Swift-1.5-Qwen3.8-Flash-Next-GSQ-RCO-GGUF)
-
-Дообученная Flash-Next. Собственные веса и проектор изображений.
+В примере используется проверенный комплект [alesha-pro](https://huggingface.co/alesha-pro/Muse-Glimmer-1.5-30B-Uncensored-Strata) с моделью IQ3_S, драфтером DFlash-2 Q4_K на 1,65 ГБ и токенизатором Meta. Всего около 15,1 ГБ. Если оба GGUF и папка токенизатора `packed-int4/` уже лежат рядом, пропустите загрузку и передайте их общий каталог через `--model-dir`.
 
 ```bash
-python terminal/strata.py launch --plan --family swift --model IQ2_XS
+hf download alesha-pro/Muse-Glimmer-1.5-30B-Uncensored-Strata \
+  --revision c70ce50d73aa807db7d6bc582dacc2116dfd23db \
+  "gsq-rco-gguf/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf" \
+  "gsq-rco-gguf/dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf" \
+  packed-int4/tokenizer.json packed-int4/tokenizer_config.json \
+  packed-int4/chat_template.jinja packed-int4/config.json \
+  packed-int4/processor_config.json --local-dir models/muse
+ln -s ../packed-int4 models/muse/gsq-rco-gguf/packed-int4
+./gagarin muse --model-dir models/muse/gsq-rco-gguf
 ```
 
-</details>
-<details><summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>ISTA-DASLab Flash-Next Coder</b></summary>
-
-**[О модели](docs/MODELS.md#coder)** · [Веса](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF)
-
-256 из 512 экспертов на слой. Ориентир — 32 ГБ системной памяти.
-
-```bash
-python terminal/strata.py launch --plan --family coder --model IQ1_M
-```
-
-</details>
-<details><summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen3.6-35B-A3B</b></summary>
-
-**[О модели](docs/QWEN36.md)** · [Веса](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-MTP-GGUF)
-
-GGUF Unsloth со встроенным MTP, гибридное выполнение на GPU и CPU.
-
-```bash
-python terminal/strata.py launch --plan --family qwen36 --model UD-Q4_K_XL
-```
-
-</details>
-<details><summary><img src="docs/media/models/ornith.svg" width="22" alt="" align="middle"> &nbsp;<b>Ornith-1.5-35B-A3B</b></summary>
-
-**[О модели](docs/MODELS.md#ornith-15-35b-a3b)** · [Веса](https://huggingface.co/ornith-ai/Ornith-1.5-35B-A3B-GGUF)
-
-GGUF Ornith AI с MTP для той же архитектуры.
-
-```bash
-python terminal/strata.py launch --plan --family ornith --model Q4_K_M
-```
-
-</details>
-<details><summary><img src="docs/media/models/hunyuan.svg" width="22" alt="" align="middle"> &nbsp;<b>Tencent Hy4-Flash 220B-A12B</b></summary>
-
-**[О модели](docs/MODELS.md#tencent-hy4-flash)** · [Веса](https://huggingface.co/strata-engine/Hy4-Flash-Strata) · [GGUF](docs/hy4-flash/README.md)
-
-Отдельный движок `strata-hy4` и шард Engram 67,6 ГБ. Для [GGUF](docs/hy4-flash/README.md) передайте `--model-path` и первый из двух шардов.
-
-```bash
-python terminal/strata.py launch --plan --family hy4-flash --model SQ-64
-```
-
-Для локального GGUF AngelSlim укажите первый шард.
-
-```bash
-python terminal/strata.py launch --plan --family hy4-flash --model-path /path/to/first.gguf
-```
-
-</details>
-<details><summary><picture><source media="(prefers-color-scheme: dark)" srcset="docs/media/models/thinking-machines-white.png"><img src="docs/media/models/thinking-machines.png" width="22" alt="" align="middle"></picture> &nbsp;<b>Thinking Machines Inkling-2-Mini</b></summary>
-
-**[О модели](docs/MODELS.md#inkling-2-mini)** · [Веса](https://huggingface.co/strata-engine/Inkling-2-Mini-Strata) · [GSQ-RCO](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF) · [Unsloth](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF)
-
-`strata-inkling`, нативный формат SQ или совместимый GGUF. Доступен DFlash-2.
-
-```bash
-python terminal/strata.py launch --plan --family inkling-2-mini --model SQ-15
-```
-
-</details>
-<details><summary><img src="docs/media/models/ling.svg" width="22" alt="" align="middle"> &nbsp;<b>inclusionAI Ling-3.2-Air 104B-A7.4B</b></summary>
-
-**[О модели](terminal/strata_control/ling32_family.py)** · [Веса](https://huggingface.co/strata-engine/Ling-3.2-Air-Strata) · [CMake](engine/src/ling32/CMakeLists.txt)
-
-`strata-ling32`, основной файл 86,85 ГБ и отдельные файлы для MTP и изображений.
-
-```bash
-python terminal/strata.py launch --plan --family ling-3.2-air --model SQ-96
-```
-
-</details>
-<details><summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen-Image-2.1-Turbo</b></summary>
-
-**[Генерация изображений](docs/IMAGES.md)** · [Hugging Face](https://huggingface.co/Qwen/Qwen-Image-2.1-Turbo) · `POST /v1/images/generations`
-
-Для генерации изображений используется внешняя программа `sd-cli` из stable-diffusion.cpp. Следующая команда подключает её к готовому профилю сервера.
-
-```bash
-python terminal/tools/image/install.py --config /path/to/profile.json
-```
+Каталог по умолчанию — `~/.local/share/gagarin/muse`. Для окна 128K добавьте `--max-ctx 131072`. Для [обработки изображений на CPU](engine/src/glimmer15/runner/README.md) нужны дополнительные веса и пакеты Python.
 
 </details>
 
