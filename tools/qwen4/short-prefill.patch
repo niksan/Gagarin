@@ -1,0 +1,20 @@
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -35161,6 +35161,17 @@
+                 // `exact`: a planned segment read on - the loan it was read with (what is left would size another)
+                 const int64_t want_raw = exact > 0 ? std::min(exact, o.prefill_chunk) : want_seg;
+                 int64_t want = exact <= 0 ? itl_cap_chunk(want_raw) : want_raw;
++#if defined(STRATA_Q4_LITE) && defined(STRATA_RTX30_CUDA)
++                // Keep the 512-row reduction layout for short, cold single-client prompts.
++                // Large prompts use the wider prefill path. Never recut an existing segment.
++                if (exact <= 0 && !multi_gpu && !o.prefill_head_alias && o.batch == 0 &&
++                    !itl_eligible && n > 512 && n <= 1024 && tokens == kv_stage_end && want > 512 &&
++                    std::getenv("GAGARIN_Q4_SHORT_PREFILL") != nullptr &&
++                    std::strcmp(std::getenv("GAGARIN_Q4_SHORT_PREFILL"), "1") == 0) {
++                    want = 512;
++                    std::fprintf(stderr, "Gagarin: short prompt prefill uses 512 rows (input %lld)\n", (long long) n);
++                }
++#endif
+ #if defined(STRATA_Q4_LITE) && defined(_WIN32) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+                 // F21 (#11872): on Windows WDDM CUDA at >100K active context, large auto chunks (>= 4096) can
+                 // intermittently stall/fault in batched prefill; cap auto chunks to 2048 past 100K unless overridden.

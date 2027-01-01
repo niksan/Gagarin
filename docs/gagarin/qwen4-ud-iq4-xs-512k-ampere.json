@@ -1,0 +1,38 @@
+{
+  "answer_room": false,
+  "model_name": "qwen4-35b-a3b",
+  "log": "build/qwen4-ampere/ud-iq4-xs-512k.log",
+  "exe": "build/qwen4-ampere/strata",
+  "cwd": ".",
+  "tokenizer": "models/qwen4/UD-IQ4_XS/pack/tokenizer",
+  "host": "127.0.0.1",
+  "port": 8081,
+  "effort": "high",
+  "args": [
+    "--pack", "models/qwen4/UD-IQ4_XS/pack",
+    "--native", "models/qwen4/UD-IQ4_XS/trunk40.gguf",
+    "--native-dense-gguf", "models/qwen4/UD-IQ4_XS/trunk40.gguf",
+    "--ple-gguf", "models/qwen4/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf",
+    "--expert-profile", "terminal/data/qwen4_strp_ranks.bin",
+    "--expert-cache", "auto",
+    "--prefill", "4096",
+    "--vram-reserve-mib", "512",
+    "--kv", "int8",
+    "--kv-resident", "131072",
+    "--max-context", "524288",
+    "--ple-io", "direct",
+    "--resident-experts",
+    "--draft", "dflash2",
+    "--draft-model", "models/qwen4/dflash2-q4_0-sel4.pack",
+    "--draft-tap", "block-input",
+    "--draft-conf", "0.35",
+    "--mtp-draft-vocab", "terminal/data/draft_vocab.bin",
+    "--spec", "8",
+    "--draft-cap", "8"
+  ],
+  "env": {
+    "STRATA_RTX30_Q4_EXACT": "1",
+    "STRATA_NATIVE_DENSE_ARENA": "1",
+    "GAGARIN_Q4_SHORT_PREFILL": "1"
+  }
+}
