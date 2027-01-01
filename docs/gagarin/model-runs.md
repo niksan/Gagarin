@@ -35,8 +35,23 @@ python tools/bench/gagarin_cases.py extended-10 --grade build/results/qwen4-seco
 3. Restart the server again. Set `--ctx` on the probe to the same window as the running server (262144 for 256K, 524288 for 512K). The probe places a key halfway through numbered records, requests an exact match and checks the reported input length reaches 99% of capacity. It never sets a completion budget.
 
 ```bash
-python tools/bench/gagarin_window.py --model qwen4 --port 8081 --ctx 524288
+python tools/bench/gagarin_window.py --model qwen4 --port 8081 --ctx 524288 --run build/results/qwen4-window
 ```
+
+## Comparing local builds
+
+Use the same weights, launch settings and suite for both builds. For one pair, run and grade `common-3` on A and B in separate directories. To repeat, measure A1, B1, B2, A2 in that order, restarting the server before each run. Give [the comparison tool](../../tools/bench/gagarin_compare.py) the directories in pairs. For a single pair, use only the first line and remove its trailing backslash.
+
+```bash
+python tools/bench/gagarin_compare.py build/results/qwen4-A1 build/results/qwen4-B1 \
+  build/results/qwen4-A2 build/results/qwen4-B2
+```
+
+The report lists each pair and combined totals. `delta_pct` is the percentage change from A to B. Check `graded` against `requests` before using `passed`. The comparison reads the `grades.json` saved by `--grade`, checks its file hashes and never executes model output. With no grades, `passed` is null. For two saved archive probes it checks the key and input length directly. Keep all run directories private and outside Git.
+
+The tool rejects incomplete suites, unfinished answers, missing or nonzero cache counts, invalid timings and differences in model ID, request settings, input hashes or input token counts. Verify server configuration separately. `changed` lists differences in visible text, the full message including reasoning, output length and grades. Use `--require-identical` for a nonzero exit on text, message or length changes, or a missing full-message hash in older files. SHA-256 checks on messages cannot establish token ID or logit parity.
+
+Optionally add `--gpu 0` to both runs, including the archive command if needed. The client samples `nvidia-smi` memory usage before each measured request and waits 250 ms between samples. `gpu_peak_mib` is the highest observed value for the entire card, including other processes. Brief peaks can fall between samples.
 
 ## Reading the results
 

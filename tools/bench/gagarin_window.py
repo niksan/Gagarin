@@ -1,15 +1,20 @@
 """One near-window HTTP retrieval probe using the Gagarin benchmark settings."""
 import argparse
+import sys
 import json
+import os
 from pathlib import Path
 
 if __package__:
     from . import gagarin_cases as cases
 else:
+    # Also support runpy.run_path and file-based imports outside the project.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
     import gagarin_cases as cases
 
 
 KEY = "VAULT-738291"
+WINDOWS = (262144, 524288)
 
 
 def archive(model, ctx):
@@ -23,32 +28,41 @@ def archive(model, ctx):
     return [{"role": "user", "content": text + "\nReply with just the archive key."}]
 
 
+def check(result, ctx):
+    correct = result["finish"] == "stop" and result["content"].strip() == KEY
+    full = ctx * 0.99 <= result["usage"]["prompt_tokens"] < ctx
+    return correct, full
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", choices=cases.MODELS, required=True)
     parser.add_argument("--muse-tokenizer", type=Path, help="local tokenizer.json for counting Muse reasoning tokens")
-    parser.add_argument("--ctx", type=int, choices=(262144, 524288), required=True)
+    parser.add_argument("--ctx", type=cases.metrics.parse_context, choices=WINDOWS, required=True,
+                        help="window capacity in tokens or K units (256k or 512k)")
     parser.add_argument("--port", type=int, default=8080)
+    parser.add_argument("--run", type=Path, help="also save the probe for gagarin_compare.py in a new directory")
+    parser.add_argument("--gpu", type=int, help="sample device-wide memory.used on this nvidia-smi index")
     args = parser.parse_args()
     if not 1 <= args.port <= 65535:
         parser.error("port outside 1..65535")
+    if args.gpu is not None and args.gpu < 0:
+        parser.error("--gpu requires a nonnegative device index")
     tokenizer = cases.muse_tokenizer(parser, args)
+    if args.run:
+        os.umask(0o077)
+        args.run.mkdir(parents=True, exist_ok=False)
     cases.run(cases.warmup(args.model), args.port)
     prompt = archive(args.model, args.ctx)
-    result = cases.run(cases.request(args.model, "window", "archive", prompt), args.port, tokenizer)
-    usage = result["usage"]
-    timings = result["timings"] or {}
-    hits = (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
-    if hits is None:
-        hits = timings.get("cache_n")
-    if hits is None:
-        hits = timings.get("cached_tokens")
-    correct = result["finish"] == "stop" and result["content"].strip() == KEY
-    full = args.ctx * 0.99 <= usage["prompt_tokens"] < args.ctx
-    print(json.dumps({"window": args.ctx, "usage": usage, "timings": result["timings"],
-                      "wall_s": result["wall_s"], "finish": result["finish"],
-                      "think": result["think"], "near_window": full, "correct": correct}, indent=2))
-    return int(not (hits == 0 and full and correct))
+    result = cases.run(cases.request(args.model, "window", "archive", prompt), args.port, tokenizer, args.gpu)
+    correct, full = check(result, args.ctx)
+    result.update(window=args.ctx, near_window=full, correct=correct)
+    if args.run:
+        cases.save_result(args.run, "window", "archive", prompt, result)
+    keys = ("window", "usage", "timings", "wall_s", "finish", "think", "near_window", "correct",
+            "gpu", "gpu_peak_mib", "gpu_samples")
+    print(json.dumps({key: result[key] for key in keys if key in result}, indent=2))
+    return int(not (cases.metrics.uncached(result) and full and correct))
 
 
 if __name__ == "__main__":

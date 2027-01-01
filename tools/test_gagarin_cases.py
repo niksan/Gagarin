@@ -65,7 +65,11 @@ class Suites(unittest.TestCase):
                 bodies.extend(cases.request(model, suite, name, []) for name in names)
             for body in bodies:
                 self.assertEqual((body["temperature"], body["top_k"], body["top_p"]), (temp, k, prob))
+                self.assertEqual(body["model"], cases.MODELS[model])
+                self.assertEqual(body.get("min_p"), 0.005 if model == "nemo" else None)
                 self.assertEqual(body["reasoning_effort"], "high")
+                self.assertEqual(body["seed"], 42)
+                self.assertFalse(body["stream"])
                 self.assertFalse(body["prefix_cache"])
                 self.assertFalse({"max_tokens", "max_completion_tokens", "max_output_tokens",
                                   "reasoning_budget", "thinking_budget"} & body.keys())

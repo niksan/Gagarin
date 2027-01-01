@@ -1,5 +1,7 @@
 """Prepare, run or grade the fixed Gagarin suites. See docs/gagarin/test-suites.md."""
 import argparse
+import sys
+from contextlib import closing
 import hashlib
 import http.client
 import json
@@ -10,10 +12,18 @@ import subprocess
 import tempfile
 import time
 
+if __package__:
+    from . import gagarin_metrics as metrics
+else:
+    # Also support runpy.run_path and file-based imports outside the project.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import gagarin_metrics as metrics
+
 ROOT = Path(__file__).resolve().parents[2]
 CATALOG = json.loads((ROOT / "docs/gagarin/suites.json").read_bytes())
 DATA = Path(os.environ.get("GAGARIN_BENCH_DATA", Path.home() / ".local/share/gagarin/benchmarks"))
-MODELS = {"muse": "muse-glimmer", "qwen4": "qwen4-35b-a3b", "nemo": "nemochonk-gsq-rco-iq2_xxs"}
+MODELS = metrics.MODELS
+RTX3090 = metrics.SAMPLING
 SYSTEM = "Ты опытный Python-разработчик."
 SUFFIX = ("\n\nНапиши решение на Python 3, только стандартная библиотека. В ответе дай один блок кода ```python "
           "с полной реализацией `{ep}` и нужными импортами. Без тестов и примеров запуска.")
@@ -74,13 +84,6 @@ def load_cases(names, folder):
     return {name: cases[name] for name in names}
 
 
-RTX3090 = {
-    "qwen4": dict(temperature=0.6, top_p=0.95, top_k=20),
-    "muse": dict(temperature=1.0, top_p=0.95, top_k=64),
-    "nemo": dict(temperature=1.0, top_p=1.0, top_k=0, min_p=0.005),
-}
-
-
 def request(model, suite, key, prompt):
     # The server may use the remaining context. The benchmark never caps the
     # completion or the reasoning budget, including during warmup.
@@ -105,16 +108,16 @@ def reasoning_count(choice, usage, tokenizer):
 def muse_tokenizer(parser, args):
     if args.muse_tokenizer is None:
         return None
-    if args.model != "muse" or not getattr(args, "run", True):
+    if args.model != "muse":
         parser.error("--muse-tokenizer requires a live Muse run")
     from tokenizers import Tokenizer
     return Tokenizer.from_file(str(args.muse_tokenizer))
 
 
-def run(body, port, tokenizer=None):
+def run(body, port, tokenizer=None, gpu=None):
     # Never send the local corpus to a proxy, remote host or redirect.
     server = http.client.HTTPConnection("127.0.0.1", port, timeout=None)
-    try:
+    with closing(server), metrics.monitor_gpu(gpu) as samples:
         start = time.monotonic()
         server.request("POST", "/v1/chat/completions", json.dumps(body).encode(),
                        {"Content-Type": "application/json"})
@@ -123,15 +126,26 @@ def run(body, port, tokenizer=None):
             raise RuntimeError(f"Local server returned HTTP {response.status}: {response.read(300)!r}")
         data = json.loads(response.read())
         wall = time.monotonic() - start
-    finally:
-        server.close()
     if data.get("model") != body["model"]:
         raise ValueError(f"Expected {body['model']}, received {data.get('model')!r}")
     choice = data["choices"][0]
-    return {"content": choice["message"].get("content") or "", "finish": choice["finish_reason"],
+    content = choice["message"].get("content") or ""
+    return {"content": content, "finish": choice["finish_reason"],
+            "content_sha256": metrics.fingerprint(content), "message_sha256": metrics.fingerprint(choice["message"]),
             "think": reasoning_count(choice, data["usage"], tokenizer),
             "model": data.get("model"), "usage": data["usage"], "timings": data.get("timings"),
-            "wall_s": wall, "parameters": {k: v for k, v in body.items() if k != "messages"}}
+            "wall_s": wall, "parameters": {k: v for k, v in body.items() if k != "messages"}, **samples}
+
+
+def prompt_hash(prompt):
+    # Keep the original serialization so old runs can still be graded.
+    return hashlib.sha256(json.dumps(prompt, ensure_ascii=False).encode()).hexdigest()
+
+
+def save_result(folder, suite, name, prompt, result):
+    record = dict(result, id=name, suite=suite, messages_sha256=prompt_hash(prompt))
+    with (folder / (name + ".json")).open("x", encoding="utf-8") as file:
+        json.dump(record, file, ensure_ascii=False, indent=2)
 
 
 def answer_letter(text):
@@ -196,12 +210,17 @@ def main():
     parser.add_argument("--model", choices=MODELS)
     parser.add_argument("--muse-tokenizer", type=Path, help="local tokenizer.json for counting Muse reasoning tokens")
     parser.add_argument("--port", type=int, default=8080)
+    parser.add_argument("--gpu", type=int, help="sample device-wide memory.used on this nvidia-smi index")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--export", type=Path, help="write messages to a new JSONL file")
     mode.add_argument("--run", type=Path, help="send to a local server and save responses in a new directory")
-    mode.add_argument("--grade", type=Path, help="grade saved answers, running generated Python only in bubblewrap")
+    mode.add_argument("--grade", type=Path, help="grade saved answers in bubblewrap and save grades.json")
     args = parser.parse_args()
     names = CATALOG["suites"][args.suite]
+    if args.gpu is not None and (not args.run or args.gpu < 0):
+        parser.error("--gpu requires --run and a nonnegative device index")
+    if args.muse_tokenizer and not args.run:
+        parser.error("--muse-tokenizer requires a live Muse run")
     if not any((args.export, args.run, args.grade)):
         print(" ".join(names))
         return
@@ -222,23 +241,25 @@ def main():
     if args.run:
         args.run.mkdir(parents=True, exist_ok=False)
         run(warmup(args.model), args.port)
-    passed = 0
+    grades = {}
     for name, (prompt, task) in cases.items():
-        digest = hashlib.sha256(json.dumps(prompt, ensure_ascii=False).encode()).hexdigest()
-        file = (args.run or args.grade) / (name + ".json")
         if args.run:
-            result = run(request(args.model, args.suite, name, prompt), args.port, tokenizer)
-            result.update(id=name, suite=args.suite, messages_sha256=digest)
-            file.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+            result = run(request(args.model, args.suite, name, prompt), args.port, tokenizer, args.gpu)
+            save_result(args.run, args.suite, name, prompt, result)
             print(name, result["finish"], result["usage"]["completion_tokens"], flush=True)
         else:
-            result = json.loads(file.read_bytes())
-            if (result["id"], result["suite"], result["messages_sha256"]) != (name, args.suite, digest):
+            raw = (args.grade / (name + ".json")).read_bytes()
+            result = json.loads(raw)
+            if (result["id"], result["suite"], result["messages_sha256"]) != (name, args.suite, prompt_hash(prompt)):
                 raise ValueError(f"{name}: different case, suite or prompt")
             ok = grade(task, result, args.suite == "python-40")
             print(name, "PASS" if ok else "FAIL", flush=True)
-            passed += ok
+            grades[name] = dict(passed=ok, sha256=hashlib.sha256(raw).hexdigest())
     if args.grade:
+        with tempfile.NamedTemporaryFile("w", dir=args.grade, delete=False) as report:
+            json.dump(grades, report, indent=2)
+        Path(report.name).replace(args.grade / "grades.json")
+        passed = sum(entry["passed"] for entry in grades.values())
         print(f"Passed {passed}/{len(cases)}")
         return int(passed != len(cases))
 
