@@ -612,8 +612,12 @@ template<int T> __global__ __launch_bounds__(32*Y16) void product16(Plan p){shar
 // multiplies four tiles by four 16-row panels. An IMMA takes four cycles of an
 // SM and shared memory delivers 128 bytes per cycle, so every operand has to
 // serve several IMMAs. The codes of the next block arrive during the product.
-template<int T> struct Wide {
-    static constexpr int tiles=8,panels=8,X=2,Y=4,warps=panels/X*tiles/Y,each=tiles/warps;
+// A 64-row prompt only needs four activation panels. A 64x32 CTA
+// decodes one eight-row weight tile per warp and keeps the integer
+// accumulation order of the 128x64 CTA, without computing 64 dummy rows.
+template<int T,bool Short=false> struct Wide {
+    static constexpr int tiles=Short?4:8,panels=Short?4:8,X=Short?1:2,Y=4;
+    static constexpr int warps=panels/X*tiles/Y,each=tiles/warps;
     static constexpr int planes=kind(T)==digits?2:1;
     static constexpr bool minimum=terms(T)==2&&kind(T)!=floats;
     // The largest codebooks stay in global memory.
@@ -628,19 +632,20 @@ template<int T> struct Wide {
     // Two groups per SM leave 128 registers per thread. Q4_K and Q5_K need
     // more and run one group at a time. For Q6_K and IQ2_XXS it is enough to
     // keep the input scales of two blocks here.
-    static constexpr int residents=T==12||T==13?1:2;
+    static constexpr int residents=Short?5:T==12||T==13?1:2;
     static constexpr bool parked=T==14||T==16;
     alignas(16) float scale[parked?2:1][parked?warps:1][X][16];
 };
-template<int T> __global__ __launch_bounds__(32*Wide<T>::warps,Wide<T>::residents) void product128(Plan p){
-    using Shared=Wide<T>;
+template<int T,bool Short=false> __global__ __launch_bounds__(32*Wide<T,Short>::warps,Wide<T,Short>::residents) void product128(Plan p){
+    using Shared=Wide<T,Short>;
+    constexpr int P=Shared::panels;
     constexpr int B=tile_bytes(T),X=Shared::X,Y=Shared::Y,each=Shared::each;
     constexpr bool minimum=Shared::minimum;
     extern __shared__ uint4 heap[];
     auto& shared=*reinterpret_cast<Shared*>(heap);
     const char* lut=Shared::table?shared.lut:reinterpret_cast<const char*>(tables[table_slot(T)]);
     int warp=threadIdx.x/32,l=threadIdx.x%32,r=l/4,t=l%4;
-    int row=(blockIdx.x*8+warp%(8/X)*X)*16,mine=warp/(8/X)*Y,first=blockIdx.y*Shared::tiles;
+    int row=(blockIdx.x*P+warp%(P/X)*X)*16,mine=warp/(P/X)*Y,first=blockIdx.y*Shared::tiles;
     // A short last group repeats its last rows.
     int source=min(first+each*warp,p.tiles-each),dest=min(first+mine,p.tiles-Y);
     auto at=[&]{int i=source;auto& w=p.part[choose(p,i)];return locate(w,B,p.blocks,i);}();
@@ -824,9 +829,9 @@ template<int T> __global__ __launch_bounds__(32*Wide<T>::warps,Wide<T>::resident
     }
     // Not kept in registers during the loop.
     warp=threadIdx.x/32;
-    int local=min(int(blockIdx.y)*Shared::tiles+warp/(8/X)*Y,p.tiles-Y);
+    int local=min(int(blockIdx.y)*Shared::tiles+warp/(P/X)*Y,p.tiles-Y);
     auto& w=p.part[choose(p,local)];
-    row=(blockIdx.x*8+warp%(8/X)*X)*16;
+    row=(blockIdx.x*P+warp%(P/X)*X)*16;
     #pragma unroll
     for(int x=0;x<X;x++)
         #pragma unroll
@@ -997,6 +1002,15 @@ static void project(const bf* x,int m,Layout l,Part* part,int count,void* scratc
         for(int k=i;k<count;k++)if(part[k].type==type){add(part[k]);part[k].type=0;}
         dispatch(type,[&](auto t){
             constexpr int T=decltype(t)::value;
+            if constexpr(T==11||T==18||T==21){
+                if(m==64){
+                    using Tile=Wide<T,true>;
+                    static_assert(sizeof(Tile)<=48*1024);
+                    // Each wide projection above has a whole number of 64-row groups.
+                    product128<T,true><<<dim3(1,p.tiles/Tile::tiles),32*Tile::warps,sizeof(Tile),st>>>(p);
+                    return;
+                }
+            }
             if(wide)product128<T><<<dim3(panels/8,(p.tiles+Wide<T>::tiles-1)/Wide<T>::tiles),32*Wide<T>::warps,sizeof(Wide<T>),st>>>(p);
             else launch(t);
         });

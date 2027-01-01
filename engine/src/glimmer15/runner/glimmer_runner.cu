@@ -1279,7 +1279,7 @@ struct Session {
                 &&env("GLIMMER_PP_PAD",1)?128-last:0;
         const int wide_tail=fast_prefill && resident && !options->image_rows &&
                 !directed && !ranks[0]->sim && ranks[0]->head.l.ggml && !ranks[0]->w.packed
-            ? glimmer::PrefixIndex::tail_width(p,last,batch,ranks[0]->allocation,extended&&retain)
+            ? glimmer::PrefixIndex::tail_width(p,last,batch,ranks[0]->allocation,extended&&retain,mesh.nr==1)
             : 0;
         if(wide_tail)pad=wide_tail-last;
         // The last shadow pass shares the decode bucket. After an unaligned

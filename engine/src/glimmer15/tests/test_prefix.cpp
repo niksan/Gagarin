@@ -111,6 +111,20 @@ int main() try {
                 throw std::runtime_error("unsafe wide tail");
         }
     }
+    for(int batch:{64,128,256,512}) for(int last=49;last<=64;++last){
+        const int expected=last==batch?0:64;
+        if(PrefixIndex::tail_width(512+last,last,batch,576,true,true)!=expected ||
+           PrefixIndex::tail_width(512+last,last,batch,575,true,true)!=0 ||
+           PrefixIndex::tail_width(32769,last,batch,524288,true,true)!=0 ||
+           PrefixIndex::tail_width(32768,last,batch,524288,true,true)!=expected ||
+           PrefixIndex::tail_width(32769,last,batch,524288,false,true)!=expected)
+            throw std::runtime_error("incorrect single-GPU 64-row tail");
+    }
+    if(PrefixIndex::tail_width(512,48,128,524288,false,true)!=0 ||
+       PrefixIndex::tail_width(512,49,128,524288,false,false)!=128 ||
+       PrefixIndex::tail_width(512,65,128,524288,false,true)!=128 ||
+       PrefixIndex::tail_width(512,129,256,524288,false,true)!=256)
+        throw std::runtime_error("incorrect narrow tail boundary");
     if(PrefixIndex::tail_width(4095,255,256,524288,true)!=256 ||
        PrefixIndex::tail_width(3930,90,256,524288,true)!=128 ||
        PrefixIndex::tail_width(4000,48,256,524288,false)!=0 ||

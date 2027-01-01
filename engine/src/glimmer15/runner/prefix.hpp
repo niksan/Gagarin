@@ -45,9 +45,11 @@ struct PrefixIndex {
     // A wide GGUF pass can replace several 16-row tail passes. Keep the
     // old path if padding would exceed the allocation or if folding the
     // tail would skip a checkpoint after an unaligned continuation.
-    static int tail_width(int end,int last,int batch,int capacity,bool checkpoints){
+    static int tail_width(int end,int last,int batch,int capacity,bool checkpoints,bool compact64=false){
         if(last<=48 || last>256 || last==batch)return 0;
-        int width=last<=128?128:256;
+        // The single-GPU GGUF path supports a physical width of 64.
+        // Draft positions and committed KV rows still use the logical length.
+        int width=compact64&&last<=64?64:last<=128?128:256;
         if(width>batch || width-last>capacity-end)return 0;
         if(checkpoints && (end-last)/stride!=(end-1)/stride)return 0;
         return width;
