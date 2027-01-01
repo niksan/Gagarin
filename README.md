@@ -36,12 +36,11 @@ python -m pip install -r terminal/requirements.txt tokenizers==0.22.2 huggingfac
 
 ## Models
 
-Run one model at a time. Stop it with Ctrl+C before switching. The commands below assume the project root and an active virtual environment.
+Choose a model to see the weights, setup instructions and launch command. Muse and Qwen4 run through `./gagarin`. Stop the active server with Ctrl+C before switching on one GPU.
 
-The two shortcuts below run the local CUDA builds. The [Terminal models](#terminal-models) section also covers Qwen3.8, Swift, Coder, Qwen3.6, Ornith, Hy4, Inkling and Ling.
+The other language models use the included [Strata CLI](docs/TERMINAL_LAUNCH.md). We checked their `--plan` commands offline. To download components and start a model, check the resource estimate and replace `--plan` with `--yes --no-tui`. Full inference was tested on Muse and Qwen4.
 
-<details>
-<summary><img src="docs/media/models/meta.svg" width="22" alt="" align="middle"> &nbsp;<b>Meta Muse Glimmer 1.5 30B</b> · IQ3_S · 512K</summary>
+<details><summary><img src="docs/media/models/meta.svg" width="22" alt="" align="middle"> &nbsp;<b>Meta Muse Glimmer 1.5 30B</b></summary>
 
 **[Weights](https://huggingface.co/alesha-pro/Muse-Glimmer-1.5-30B-Uncensored-Strata)** · [Model terms](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) · [Context and memory](docs/muse-3090/guide.md#memory)
 
@@ -69,9 +68,7 @@ ln -s ../packed-int4 models/muse/gsq-rco-gguf/packed-int4
 The default directory is `~/.local/share/gagarin/muse`. To reduce the window, add `--max-ctx 131072`. The [CPU image encoder](engine/src/glimmer15/runner/README.md) needs additional weights and Python packages.
 
 </details>
-
-<details>
-<summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen4-35B-A3B</b> · IQ3_S / UD-IQ4_XS · 32K</summary>
+<details><summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen4-35B-A3B</b></summary>
 
 **[GSQ-RCO weights](https://huggingface.co/alesha-pro/Qwen4-35B-A3B-GSQ-RCO-Uncensored-GGUF)** · [Unsloth Dynamic](https://huggingface.co/alesha-pro/Qwen4-35B-A3B-Uncensored-GGUF) · [Server profile](docs/gagarin/qwen4.json)
 
@@ -98,15 +95,11 @@ python terminal/tools/iq_pack.py --gguf models/qwen4/trunk40.gguf \
 To reuse an existing installation, point `--config` at a local profile. Keep the matching trunk and pack together. The default profile is `~/.config/gagarin/qwen4.json`.
 
 </details>
+<details><summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen3.8-Flash-Next 125B-A6B</b></summary>
 
-### Terminal models
+**[Model details](docs/MODELS.md#qwen38-flash-next)** · [Weights](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF)
 
-These models use the [Strata CLI](docs/TERMINAL_LAUNCH.md) included in the repository. The examples preview the plan without downloading weights. To install and serve a chosen model, replace `--plan` with `--yes --no-tui`. This may download Strata components and weights. Check the memory and storage estimate before proceeding. We verified the example plans offline. Full inference on this machine was tested only for Muse and Qwen4.
-
-<details>
-<summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen3.8-Flash-Next</b> · 125B-A6B</summary>
-
-[Model details](docs/MODELS.md#qwen38-flash-next) · Two GGUF shards, including an SSD-backed n-gram table. Unsloth, Gyro and NVFP4 variants are also available.
+Two GGUF shards, including an SSD-backed n-gram table. Unsloth, Gyro and NVFP4 variants are also available.
 
 ```bash
 python terminal/strata.py launch --plan --family qwen --model Q2_0
@@ -123,55 +116,55 @@ python terminal/strata.py launch --plan --family nvfp4 --model NVFP4
 NVFP4 requires NVIDIA hardware. [OrcaRouter IQ3_XXS](docs/ORCA.md) requires manual conversion.
 
 </details>
+<details><summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>UkisAI Swift 1.5</b></summary>
 
-<details>
-<summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Swift 1.5</b> · UkisAI</summary>
+**[Model details](docs/MODELS.md#swift-15)** · [Weights](https://huggingface.co/ukisai/Swift-1.5-Qwen3.8-Flash-Next-GSQ-RCO-GGUF)
 
-[Model details](docs/MODELS.md#swift-15) · Flash-Next fine-tune with its own weights and image projector.
+Flash-Next fine-tune with its own weights and image projector.
 
 ```bash
 python terminal/strata.py launch --plan --family swift --model IQ2_XS
 ```
 
 </details>
+<details><summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>ISTA-DASLab Flash-Next Coder</b></summary>
 
-<details>
-<summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Flash-Next Coder</b> · ISTA-DASLab</summary>
+**[Model details](docs/MODELS.md#coder)** · [Weights](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF)
 
-[Model details](docs/MODELS.md#coder) · 256 of 512 experts per layer. Plan for 32 GB of system RAM.
+256 of 512 experts per layer. Plan for 32 GB of system RAM.
 
 ```bash
 python terminal/strata.py launch --plan --family coder --model IQ1_M
 ```
 
 </details>
+<details><summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen3.6-35B-A3B</b></summary>
 
-<details>
-<summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen3.6-35B-A3B</b></summary>
+**[Model details](docs/QWEN36.md)** · [Weights](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-MTP-GGUF)
 
-[Model details](docs/QWEN36.md) · Unsloth GGUF with built-in MTP and hybrid CPU/GPU inference.
+Unsloth GGUF with built-in MTP and hybrid CPU/GPU inference.
 
 ```bash
 python terminal/strata.py launch --plan --family qwen36 --model UD-Q4_K_XL
 ```
 
 </details>
+<details><summary><img src="docs/media/models/ornith.svg" width="22" alt="" align="middle"> &nbsp;<b>Ornith-1.5-35B-A3B</b></summary>
 
-<details>
-<summary><b>Ornith-1.5-35B-A3B</b></summary>
+**[Model details](docs/MODELS.md#ornith-15-35b-a3b)** · [Weights](https://huggingface.co/ornith-ai/Ornith-1.5-35B-A3B-GGUF)
 
-[Model details](docs/MODELS.md#ornith-15-35b-a3b) · Ornith AI GGUF with MTP on the Qwen3.6 engine path.
+Ornith AI GGUF with MTP on the Qwen3.6 engine path.
 
 ```bash
 python terminal/strata.py launch --plan --family ornith --model Q4_K_M
 ```
 
 </details>
+<details><summary><img src="docs/media/models/hunyuan.svg" width="22" alt="" align="middle"> &nbsp;<b>Tencent Hy4-Flash 220B-A12B</b></summary>
 
-<details>
-<summary><img src="docs/media/models/hunyuan.svg" width="22" alt="" align="middle"> &nbsp;<b>Tencent Hy4-Flash</b> · 220B-A12B</summary>
+**[Model details](docs/MODELS.md#tencent-hy4-flash)** · [Weights](https://huggingface.co/strata-engine/Hy4-Flash-Strata) · [GGUF](docs/hy4-flash/README.md)
 
-[Model details](docs/MODELS.md#tencent-hy4-flash) · `strata-hy4` and the 67.6 GB Engram shard. For [GGUF](docs/hy4-flash/README.md), pass `--model-path` with the first of two shards.
+`strata-hy4` and the 67.6 GB Engram shard. For [GGUF](docs/hy4-flash/README.md), pass `--model-path` with the first of two shards.
 
 ```bash
 python terminal/strata.py launch --plan --family hy4-flash --model SQ-64
@@ -184,32 +177,39 @@ python terminal/strata.py launch --plan --family hy4-flash --model-path /path/to
 ```
 
 </details>
+<details><summary><picture><source media="(prefers-color-scheme: dark)" srcset="docs/media/models/thinking-machines-white.png"><img src="docs/media/models/thinking-machines.png" width="22" alt="" align="middle"></picture> &nbsp;<b>Thinking Machines Inkling-2-Mini</b></summary>
 
-<details>
-<summary><picture><source media="(prefers-color-scheme: dark)" srcset="docs/media/models/thinking-machines-white.png"><img src="docs/media/models/thinking-machines.png" width="22" alt="" align="middle"></picture> &nbsp;<b>Thinking Machines Inkling-2-Mini</b> · 26.4B-A3.4B</summary>
+**[Model details](docs/MODELS.md#inkling-2-mini)** · [Weights](https://huggingface.co/strata-engine/Inkling-2-Mini-Strata) · [GSQ-RCO](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF) · [Unsloth](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF)
 
-[Model details](docs/MODELS.md#inkling-2-mini) · `strata-inkling`, an SQ pack or a compatible GGUF. Supports DFlash-2.
+`strata-inkling`, an SQ pack or a compatible GGUF. Supports DFlash-2.
 
 ```bash
 python terminal/strata.py launch --plan --family inkling-2-mini --model SQ-15
 ```
 
 </details>
+<details><summary><img src="docs/media/models/ling.svg" width="22" alt="" align="middle"> &nbsp;<b>inclusionAI Ling-3.2-Air 104B-A7.4B</b></summary>
 
-<details>
-<summary><b>inclusionAI Ling-3.2-Air</b> · 104B-A7.4B</summary>
+**[Model details](terminal/strata_control/ling32_family.py)** · [Weights](https://huggingface.co/strata-engine/Ling-3.2-Air-Strata) · [CMake](engine/src/ling32/CMakeLists.txt)
 
-[Model details](terminal/strata_control/ling32_family.py) · `strata-ling32`, an 86.85 GB main file and separate MTP and vision files.
+`strata-ling32`, an 86.85 GB main file and separate MTP and vision files.
 
 ```bash
 python terminal/strata.py launch --plan --family ling-3.2-air --model SQ-96
 ```
 
 </details>
+<details><summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen-Image-2.1-Turbo</b></summary>
 
-### Optional image generation
+**[Image generation](docs/IMAGES.md)** · [Hugging Face](https://huggingface.co/Qwen/Qwen-Image-2.1-Turbo) · `POST /v1/images/generations`
 
-[Qwen-Image-2.1-Turbo](docs/IMAGES.md) uses the external `sd-cli` program from stable-diffusion.cpp. The optional endpoint is `POST /v1/images/generations`. It is separate from vision input for chat.
+Optional image generation via the external `sd-cli` program from stable-diffusion.cpp. The following command adds it to an existing server profile.
+
+```bash
+python terminal/tools/image/install.py --config /path/to/profile.json
+```
+
+</details>
 
 ## API
 
