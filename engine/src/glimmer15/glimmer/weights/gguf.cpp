@@ -140,7 +140,22 @@ void Weights::load_gguf(const filesystem::path& path,bool draft){
     // Small dense draft projections use the existing BF16 selector and convolution kernels.
     auto aux=[&](string key,string name,uint64_t n,uint64_t k){
         const auto& t=find(name+".weight",{k,n});
-        expect(t.type==12,"expected Q4_K: "+name);
+        // Later DFlash GGUFs store these 13 projections directly in BF16.
+        // The GGUF mapping is retained by Weights for the lifetime of the view.
+        if(t.type==30){
+            const auto* src=file->tensor_data(t);
+            int bad=0;
+            #pragma omp parallel for reduction(|:bad) schedule(static)
+            for(size_t i=0;i<n*k;i++){
+                uint16_t bits;
+                memcpy(&bits,src+2*i,sizeof(bits));
+                bad|=(bits&0x7f80)==0x7f80;
+            }
+            expect(!bad,"nonfinite draft projection: "+name);
+            tensors[key]={src,n*k*2,{n,k},"BF16"};
+            return;
+        }
+        expect(t.type==12,"expected Q4_K or BF16: "+name);
         auto data=shared_ptr<uint16_t[]>(new uint16_t[n*k]);
         dequant_q4k(file->tensor_data(t),n*k/256,data.get());
         maps.emplace_back(data,reinterpret_cast<const uint8_t*>(data.get()));

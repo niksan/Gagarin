@@ -1,4 +1,4 @@
-// Optional CPU check using a local Muse Q4_K draft. Build with glimmer_weights
+// Optional CPU check using a Muse draft with Q4_K or BF16 auxiliary tensors. Build with glimmer_weights
 // and ../../include on the include path. Pass the draft GGUF as argv[1].
 #include "glimmer/weights/weights.hpp"
 #include "strata/artifact/gguf_reader.hpp"
@@ -16,9 +16,15 @@ int main(int argc,char** argv)try{
     auto check=[&](const std::string& source,const std::string& target){
         auto tensor=file.find(source+".weight");
         const auto& bf=draft.at(target);
-        if(!tensor||tensor->type!=12||bf.dtype!="BF16"||bf.bytes!=2*tensor->elements())
+        if(!tensor||(tensor->type!=12&&tensor->type!=30)||bf.dtype!="BF16"||bf.bytes!=2*tensor->elements())
             throw std::runtime_error("invalid auxiliary projection");
         auto data=file.tensor_data(*tensor);
+        if(tensor->type==30){
+            if(std::memcmp(data,bf.data,bf.bytes)!=0)
+                throw std::runtime_error("native BF16 mismatch in "+source);
+            values+=tensor->elements();
+            return;
+        }
         for(size_t b=0;b<tensor->elements()/256;b++){
             float row[256];
             if(!strata::quant::dequant_row(strata::quant::Type::Q4_K,data+144*b,row,256))
