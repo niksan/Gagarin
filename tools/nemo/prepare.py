@@ -26,14 +26,15 @@ def verify(folder, manifest):
                 raise ValueError(f"SHA-256 mismatch: {path}")
 
 
-def profile(folder, ram_gib=10):
+def profile(folder, ram_gib=10, ctx=32768):
     return {
+        "answer_room": False,
         "model_name": "nemochonk-gsq-rco-iq2_xxs",
         "arch": "nemochonk", "family": "nemochonk",
         "exe": str(BUILD / "ncx"), "cwd": str(TERMINAL),
         "tokenizer": str(BUILD / "tokenizer"), "log": str(BUILD / "server.log"),
         "host": "127.0.0.1", "port": 8080,
-        "args": ["--model", str(folder / MODEL), "--ctx", "32768", "--kv", "bf16",
+        "args": ["--model", str(folder / MODEL), "--ctx", str(ctx), "--kv", "bf16",
                  "--conversation-cache-mib", "0"],
         "nemochonk_dmtp5": str(folder / DRAFT),
         "reasoning_effort": "high",
@@ -45,6 +46,8 @@ def profile(folder, ram_gib=10):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model-dir", type=Path, default=ROOT / "models/nemo")
+    parser.add_argument("--ctx", type=int, choices=(32768, 262144, 524288), default=32768,
+                        help="context window in tokens (default 32768)")
     parser.add_argument("--ram-gib", type=int, choices=(10, 14), default=10,
                         help="system RAM budget for the expert cache on a 24 GiB GPU")
     args = parser.parse_args()
@@ -68,7 +71,7 @@ def main():
             file.replace(dest / file.name)
     dst = BUILD / "runner.json"
     with tempfile.NamedTemporaryFile(mode="w", dir=BUILD, delete=False) as out:
-        json.dump(profile(folder, args.ram_gib), out, indent=2)
+        json.dump(profile(folder, args.ram_gib, args.ctx), out, indent=2)
         out.write("\n")
     os.replace(out.name, dst)
     print("Ready. Start with ./gagarin nemo")

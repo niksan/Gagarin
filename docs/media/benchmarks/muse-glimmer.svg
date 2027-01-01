@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="968" height="288" viewBox="0 0 968 288" role="img" aria-labelledby="title description">
+  <title id="title">Muse Glimmer 1.5  ·  512K · RTX 3090</title>
+  <desc id="description">algo03 · Prefill 2,096, Generation 280.6 tok/s | algo08 · Prefill 2,148, Generation 184.5 tok/s | a07 · Prefill 2,240, Generation 268.1 tok/s</desc>
+  <defs>
+    <linearGradient id="sky" x2="1" y2="0.5">
+      <stop stop-color="#0e1b30"/><stop offset="1" stop-color="#0c2530"/>
+    </linearGradient>
+  </defs>
+  <rect width="968" height="288" rx="16" fill="url(#sky)"/>
+  <g font-family="DejaVu Sans, Arial, sans-serif" fill="#ecf6ff">
+    <circle cx="34" cy="27" r="5" fill="#54eacb"/>
+    <text x="48" y="33" font-size="17" fill="#e5f3fa" font-weight="700">Muse Glimmer 1.5  ·  512K</text>
+    <text x="938" y="33" font-size="16" fill="#bed1dd" font-weight="400" text-anchor="end">RTX 3090   /   common-3   /   Two runs</text>
+    <path d="M30 52H938 M484 73V265" stroke="#345061"/>
+    <text x="30" y="90" font-size="22" fill="#78B8FF" font-weight="700">Prefill</text>
+    <text x="30" y="136" font-size="42" fill="#f1f8fe" font-weight="700">2,232</text>
+    <text x="179" y="134" font-size="19" fill="#9fb9ca" font-weight="400">tok/s</text>
+    <text x="30" y="182" font-size="17" fill="#c7dce9" font-weight="400">algo03</text>
+    <rect x="117" y="171" width="229" height="12" rx="6" fill="#264054"/>
+    <rect x="117" y="171" width="214.3" height="12" rx="6" fill="#78B8FF"/>
+    <text x="452" y="183" font-size="20" fill="#f4f9fe" font-weight="700" text-anchor="end">2,096</text>
+    <text x="30" y="221" font-size="17" fill="#c7dce9" font-weight="400">algo08</text>
+    <rect x="117" y="210" width="229" height="12" rx="6" fill="#264054"/>
+    <rect x="117" y="210" width="219.6" height="12" rx="6" fill="#78B8FF"/>
+    <text x="452" y="222" font-size="20" fill="#f4f9fe" font-weight="700" text-anchor="end">2,148</text>
+    <text x="30" y="260" font-size="17" fill="#c7dce9" font-weight="400">a07</text>
+    <rect x="117" y="249" width="229" height="12" rx="6" fill="#264054"/>
+    <rect x="117" y="249" width="229.0" height="12" rx="6" fill="#78B8FF"/>
+    <text x="452" y="261" font-size="20" fill="#f4f9fe" font-weight="700" text-anchor="end">2,240</text>
+    <text x="514" y="90" font-size="22" fill="#54EACB" font-weight="700">Generation</text>
+    <text x="514" y="136" font-size="42" fill="#f1f8fe" font-weight="700">191.7</text>
+    <text x="663" y="134" font-size="19" fill="#9fb9ca" font-weight="400">tok/s</text>
+    <text x="514" y="182" font-size="17" fill="#c7dce9" font-weight="400">algo03</text>
+    <rect x="601" y="171" width="229" height="12" rx="6" fill="#264054"/>
+    <rect x="601" y="171" width="229.0" height="12" rx="6" fill="#54EACB"/>
+    <text x="936" y="183" font-size="20" fill="#f4f9fe" font-weight="700" text-anchor="end">280.6</text>
+    <text x="514" y="221" font-size="17" fill="#c7dce9" font-weight="400">algo08</text>
+    <rect x="601" y="210" width="229" height="12" rx="6" fill="#264054"/>
+    <rect x="601" y="210" width="150.6" height="12" rx="6" fill="#54EACB"/>
+    <text x="936" y="222" font-size="20" fill="#f4f9fe" font-weight="700" text-anchor="end">184.5</text>
+    <text x="514" y="260" font-size="17" fill="#c7dce9" font-weight="400">a07</text>
+    <rect x="601" y="249" width="229" height="12" rx="6" fill="#264054"/>
+    <rect x="601" y="249" width="218.8" height="12" rx="6" fill="#54EACB"/>
+    <text x="936" y="261" font-size="20" fill="#f4f9fe" font-weight="700" text-anchor="end">268.1</text>
+  </g>
+</svg>

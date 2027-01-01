@@ -74,23 +74,46 @@ def load_cases(names, folder):
     return {name: cases[name] for name in names}
 
 
+RTX3090 = {
+    "qwen4": dict(temperature=0.6, top_p=0.95, top_k=20),
+    "muse": dict(temperature=1.0, top_p=0.95, top_k=64),
+    "nemo": dict(temperature=1.0, top_p=1.0, top_k=0, min_p=0.005),
+}
+
+
 def request(model, suite, key, prompt):
-    # Reuse the same user text. Model-specific chat formatting belongs to the server.
-    body = dict(model=MODELS[model], messages=prompt, stream=False, prefix_cache=False,
-                reasoning_effort="high", seed=42, temperature=0, top_p=1, top_k=1)
-    if model == "muse" and suite != "common-3":
-        body.update(temperature=1, top_p=0.95, top_k=64)
-    if model == "nemo":
-        body.update(top_k=0, min_p=0.005)
-    if suite not in ("dialogue-19", "agent-20", "python-40") or model != "muse":
-        body["max_tokens"] = ({"muse": 16384, "qwen4": 4608, "nemo": 8192}[model]
-                              if key in CATALOG["longbench"] else 16384)
-    return body
+    # The server may use the remaining context. The benchmark never caps the
+    # completion or the reasoning budget, including during warmup.
+    return dict(model=MODELS[model], messages=prompt, stream=False, prefix_cache=False,
+                reasoning_effort="high", seed=42, **RTX3090[model])
 
 
-def run(body, port):
+def warmup(model):
+    prompt = [{"role": "user", "content": "What is 37 times 19? Answer in digits only."}]
+    return request(model, "common-3", "warm", prompt)
+
+
+def reasoning_count(choice, usage, tokenizer):
+    count = (usage.get("completion_tokens_details") or {}).get("reasoning_tokens")
+    if count is not None or tokenizer is None:
+        return count
+    message = choice["message"]
+    text = message.get("reasoning_content") or message.get("reasoning")
+    return len(tokenizer.encode(text, add_special_tokens=False).ids) if text else None
+
+
+def muse_tokenizer(parser, args):
+    if args.muse_tokenizer is None:
+        return None
+    if args.model != "muse" or not getattr(args, "run", True):
+        parser.error("--muse-tokenizer requires a live Muse run")
+    from tokenizers import Tokenizer
+    return Tokenizer.from_file(str(args.muse_tokenizer))
+
+
+def run(body, port, tokenizer=None):
     # Never send the local corpus to a proxy, remote host or redirect.
-    server = http.client.HTTPConnection("127.0.0.1", port, timeout=1800)
+    server = http.client.HTTPConnection("127.0.0.1", port, timeout=None)
     try:
         start = time.monotonic()
         server.request("POST", "/v1/chat/completions", json.dumps(body).encode(),
@@ -106,6 +129,7 @@ def run(body, port):
         raise ValueError(f"Expected {body['model']}, received {data.get('model')!r}")
     choice = data["choices"][0]
     return {"content": choice["message"].get("content") or "", "finish": choice["finish_reason"],
+            "think": reasoning_count(choice, data["usage"], tokenizer),
             "model": data.get("model"), "usage": data["usage"], "timings": data.get("timings"),
             "wall_s": wall, "parameters": {k: v for k, v in body.items() if k != "messages"}}
 
@@ -170,6 +194,7 @@ def main():
     parser.add_argument("suite", choices=CATALOG["suites"])
     parser.add_argument("--data", type=Path, default=DATA)
     parser.add_argument("--model", choices=MODELS)
+    parser.add_argument("--muse-tokenizer", type=Path, help="local tokenizer.json for counting Muse reasoning tokens")
     parser.add_argument("--port", type=int, default=8080)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--export", type=Path, help="write messages to a new JSONL file")
@@ -182,9 +207,8 @@ def main():
         return
     if args.run and (not args.model or not 1 <= args.port <= 65535):
         parser.error("--run requires --model and a valid port")
-    long_cases = (set(names) & CATALOG["longbench"].keys()) - {"a07", "a02"}
-    if args.run and args.model != "muse" and long_cases:
-        parser.error("Use Muse for long histories in the stock profiles. Never truncate a prompt.")
+    tokenizer = muse_tokenizer(parser, args)
+    # All three models have long-context profiles. The running server validates actual tokenized input.
     os.umask(0o077)
     try:
         cases = load_cases(names, args.data)
@@ -197,12 +221,13 @@ def main():
         return
     if args.run:
         args.run.mkdir(parents=True, exist_ok=False)
+        run(warmup(args.model), args.port)
     passed = 0
     for name, (prompt, task) in cases.items():
         digest = hashlib.sha256(json.dumps(prompt, ensure_ascii=False).encode()).hexdigest()
         file = (args.run or args.grade) / (name + ".json")
         if args.run:
-            result = run(request(args.model, args.suite, name, prompt), args.port)
+            result = run(request(args.model, args.suite, name, prompt), args.port, tokenizer)
             result.update(id=name, suite=args.suite, messages_sha256=digest)
             file.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
             print(name, result["finish"], result["usage"]["completion_tokens"], flush=True)

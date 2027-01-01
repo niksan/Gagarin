@@ -5,12 +5,12 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 if __package__:
-    from .bench import gagarin_cases as cases
+    from .bench import gagarin_cases as cases, gagarin_window as window
 else:
-    from bench import gagarin_cases as cases
+    from bench import gagarin_cases as cases, gagarin_window as window
 
 
 class Suites(unittest.TestCase):
@@ -53,6 +53,61 @@ class Suites(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "SHA-256"):
                     cases.load_cases(["a07"], folder)
 
+    def test_extended_order(self):
+        names = cases.CATALOG["suites"]["extended-10"]
+        self.assertEqual(names[:4], ["algo03", "algo08", "a07", "d01"])
+        self.assertEqual(set(names[0:2] + names[4:]), set(cases.CATALOG["suites"]["python-8"]))
+
+    def test_sampling_and_no_output_limits(self):
+        for model, temp, k, prob in (("qwen4", 0.6, 20, .95), ("muse", 1, 64, .95), ("nemo", 1, 0, 1)):
+            bodies = [cases.warmup(model)]
+            for suite, names in cases.CATALOG["suites"].items():
+                bodies.extend(cases.request(model, suite, name, []) for name in names)
+            for body in bodies:
+                self.assertEqual((body["temperature"], body["top_k"], body["top_p"]), (temp, k, prob))
+                self.assertEqual(body["reasoning_effort"], "high")
+                self.assertFalse(body["prefix_cache"])
+                self.assertFalse({"max_tokens", "max_completion_tokens", "max_output_tokens",
+                                  "reasoning_budget", "thinking_budget"} & body.keys())
+
+    def test_archive_has_one_key_at_midpoint(self):
+        for model in cases.MODELS:
+            for ctx in (262144, 524288):
+                message, = window.archive(model, ctx)
+                rows = message["content"].splitlines()
+                self.assertEqual(message["content"].count(window.KEY), 1)
+                self.assertIn(window.KEY, rows[(len(rows) - 2) // 2])
+                self.assertEqual(rows[-1], "Reply with just the archive key.")
+
+    def test_reasoning_count_prefers_server_and_estimates_only_when_requested(self):
+        choice = {"message": {"content": "answer", "reasoning_content": "explanation"}}
+        tokenizer = Mock()
+        tokenizer.encode.return_value.ids = [32, 84]
+        usage = {"completion_tokens_details": {"reasoning_tokens": 0}}
+        self.assertEqual(cases.reasoning_count(choice, usage, tokenizer), 0)
+        tokenizer.encode.assert_not_called()
+        self.assertIsNone(cases.reasoning_count(choice, {}, None))
+        self.assertEqual(cases.reasoning_count(choice, {}, tokenizer), 2)
+        tokenizer.encode.assert_called_once_with("explanation", add_special_tokens=False)
+
+    def test_window_requires_complete_uncached_retrieval(self):
+        for n, hits, finish, answer, expected in (
+            (260111, 0, "stop", window.KEY, 0),
+            (260111, 1, "stop", window.KEY, 1),
+            (260111, None, "stop", window.KEY, 1),
+            (260111, 0, "length", window.KEY, 1),
+            (260111, 0, "stop", "wrong key", 1),
+            (10000, 0, "stop", window.KEY, 1),
+        ):
+            result = dict(usage={"prompt_tokens": n, "prompt_tokens_details": None}, timings={"cache_n": hits},
+                          finish=finish, content=answer, wall_s=1, think=0)
+            with patch("sys.argv", ["window", "--model", "nemo", "--ctx", "262144"]), \
+                    patch.object(window.cases, "run", return_value=result) as send, patch("builtins.print"):
+                self.assertEqual(window.main(), expected)
+                self.assertEqual(send.call_count, 2)
+                for call in send.call_args_list:
+                    self.assertNotIn("max_tokens", call.args[0])
+
     def test_strict_grading(self):
         answer = {"content": "```py\ndef f(): return 1\n```", "finish": "stop"}
         with patch.object(cases, "sandbox", return_value=True) as grade:
@@ -61,15 +116,10 @@ class Suites(unittest.TestCase):
             self.assertEqual([c.args[-1] for c in grade.call_args_list[1:]], list(range(16)))
         self.assertFalse(cases.grade({"answer": "A"}, {"content": "The correct answer is A", "finish": "length"}, False))
 
-    def test_letter_parser_and_limits(self):
+    def test_letter_parser(self):
         self.assertEqual(cases.answer_letter("**The correct answer is (B)**"), "B")
         self.assertEqual(cases.answer_letter("The correct answer is D."), "D")
         self.assertIsNone(cases.answer_letter("Possibly C"))
-        for model, limit in (("muse", 16384), ("qwen4", 4608), ("nemo", 8192)):
-            body = cases.request(model, "common-3", "a07", [])
-            self.assertEqual(body["max_tokens"], limit)
-            self.assertEqual(body["temperature"], 0)
-            self.assertFalse(body["prefix_cache"])
 
 
 if __name__ == "__main__":

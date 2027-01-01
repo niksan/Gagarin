@@ -1,10 +1,14 @@
-# Muse Glimmer 1.5 on RTX 3090
+# Muse Glimmer 1.5 on RTX 3090 · January 2027 baseline
 
 [English README](../../README.md) · [Русский](#русский) · [CSV](muse-3090.csv) · [Test suites and commands](test-suites.md)
 
+[Current Muse benchmarks](../models/muse-glimmer-1.5-30b.md) · [Qwen4](../models/qwen4-35b-a3b.md) · [Mistral 5 Nano](../models/mistral-5-nano-95b.md)
+
+![Earlier Muse benchmark on RTX 3090](../media/gagarin.svg)
+
 The banner summarizes two runs of the inference code at [5e037986b](https://github.com/niksan/Gagarin/commit/5e037986b2cf292c20b9de53e38feb659ea79e66), the checked-in baseline for Gagarin. Measured on 1 January 2027 on Ubuntu 26.04, Ryzen 5 3600, 32 GB RAM, one RTX 3090 24 GB and CUDA 13.4. The power limit was 390 W.
 
-The runner used GSQ-RCO IQ3_S weights, DFlash-2 Q4_K, INT8 KV, a 524,288-token window, fast tree attention, adaptive prefill and draft pair scale 0.5. We used one client, high reasoning, temperature 1, top-k 64, top-p 0.95 and seed 42. Each process generated 48 warmup tokens before the five measured requests. Prompt reuse was off. The two runs returned the same 10,084 token IDs.
+The runner used GSQ-RCO IQ3_S weights, DFlash-2 Q4_K, INT8 KV, a 524,288-token window, fast tree attention, adaptive prefill and draft pair scale 0.5. We used one client, high reasoning, temperature 1, top-k 64, top-p 0.95 and seed 42. Each process ran one warmup request before the five measured requests. Prompt reuse was off. The two runs returned the same 10,084 token IDs.
 
 | Input | Tokens in | Tokens out | Result |
 |---|---:|---:|---|
@@ -26,9 +30,13 @@ The [LongBench v2](https://huggingface.co/datasets/zai-org/LongBench-v2) example
 
 [Как повторить тесты LongBench v2 и Python](test-suites.md) · [Имена заданий и контрольные суммы](suites.json)
 
+[Новые замеры Muse](../models/muse-glimmer-1.5-30b.ru.md) · [Qwen4](../models/qwen4-35b-a3b.ru.md) · [Mistral 5 Nano](../models/mistral-5-nano-95b.ru.md)
+
+![Ранний замер Muse на RTX 3090](../media/gagarin-ru.svg)
+
 Баннер показывает два прогона кода [5e037986b](https://github.com/niksan/Gagarin/commit/5e037986b2cf292c20b9de53e38feb659ea79e66), который вошёл в первую сборку Gagarin. Измерения выполнены 1 января 2027 года на Ubuntu 26.04, Ryzen 5 3600, 32 ГБ RAM, одной RTX 3090 24 ГБ и CUDA 13.4. Лимит мощности — 390 Вт.
 
-Модель GSQ-RCO IQ3_S, драфтер DFlash-2 Q4_K, INT8 KV, ёмкость окна 524 288 токенов. Включены Fast Tree Attention и Adaptive Prefill. Вес пар — 0,5. Один клиент, режим high, температура 1, top-k 64, top-p 0,95 и seed 42. Перед каждым прогоном генерировались 48 токенов для прогрева. Префикс между запросами не переиспользовался. В обоих прогонах совпали все 10 084 выходных ID.
+Модель GSQ-RCO IQ3_S, драфтер DFlash-2 Q4_K, INT8 KV, ёмкость окна 524 288 токенов. Включены Fast Tree Attention и Adaptive Prefill. Вес пар — 0,5. Один клиент, режим high, температура 1, top-k 64, top-p 0,95 и seed 42. Перед каждым прогоном выполнялся один прогревочный запрос. Префикс между запросами не переиспользовался. В обоих прогонах совпали все 10 084 выходных ID.
 
 В таблице приведены три полных примера [LongBench v2](https://huggingface.co/datasets/zai-org/LongBench-v2) с локальными именами и две задачи Python. Ответы по истории агента правильны в одном случае из двух, ответ по истории диалога ошибочен. Оба решения на Python прошли скрытые тесты в изоляции без сети. Пять примеров не заменяют полный бенчмарк.
 

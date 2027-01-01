@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="968" height="250" viewBox="0 0 968 250" role="img" aria-labelledby="title description">
+  <title id="title">NemoChonk Nano  ·  256K / 512K · RTX 3090</title>
+  <desc id="description">256K · Префилл 3 878, Генерация 173,6 ток/с | 512K · Префилл 3 656, Генерация 163,1 ток/с</desc>
+  <defs>
+    <linearGradient id="sky" x2="1" y2="0.5">
+      <stop stop-color="#0e1b30"/><stop offset="1" stop-color="#0c2530"/>
+    </linearGradient>
+  </defs>
+  <rect width="968" height="250" rx="16" fill="url(#sky)"/>
+  <g font-family="DejaVu Sans, Arial, sans-serif" fill="#ecf6ff">
+    <circle cx="34" cy="27" r="5" fill="#54eacb"/>
+    <text x="48" y="33" font-size="17" fill="#e5f3fa" font-weight="700">NemoChonk Nano  ·  256K / 512K</text>
+    <text x="938" y="33" font-size="16" fill="#bed1dd" font-weight="400" text-anchor="end">RTX 3090   /   common-3   /   Два прогона</text>
+    <path d="M30 52H938 M484 73V227" stroke="#345061"/>
+    <text x="30" y="90" font-size="22" fill="#78B8FF" font-weight="700">Префилл</text>
+    <text x="30" y="126" font-size="20" fill="#d7e8f2" font-weight="400">по размеру окна, ток/с</text>
+    <text x="30" y="176" font-size="17" fill="#c7dce9" font-weight="400">256K</text>
+    <rect x="117" y="165" width="229" height="12" rx="6" fill="#264054"/>
+    <rect x="117" y="165" width="229.0" height="12" rx="6" fill="#78B8FF"/>
+    <text x="452" y="177" font-size="20" fill="#f4f9fe" font-weight="700" text-anchor="end">3 878</text>
+    <text x="30" y="215" font-size="17" fill="#c7dce9" font-weight="400">512K</text>
+    <rect x="117" y="204" width="229" height="12" rx="6" fill="#264054"/>
+    <rect x="117" y="204" width="215.9" height="12" rx="6" fill="#78B8FF"/>
+    <text x="452" y="216" font-size="20" fill="#f4f9fe" font-weight="700" text-anchor="end">3 656</text>
+    <text x="514" y="90" font-size="22" fill="#54EACB" font-weight="700">Генерация</text>
+    <text x="514" y="126" font-size="20" fill="#d7e8f2" font-weight="400">по размеру окна, ток/с</text>
+    <text x="514" y="176" font-size="17" fill="#c7dce9" font-weight="400">256K</text>
+    <rect x="601" y="165" width="229" height="12" rx="6" fill="#264054"/>
+    <rect x="601" y="165" width="229.0" height="12" rx="6" fill="#54EACB"/>
+    <text x="936" y="177" font-size="20" fill="#f4f9fe" font-weight="700" text-anchor="end">173,6</text>
+    <text x="514" y="215" font-size="17" fill="#c7dce9" font-weight="400">512K</text>
+    <rect x="601" y="204" width="229" height="12" rx="6" fill="#264054"/>
+    <rect x="601" y="204" width="215.2" height="12" rx="6" fill="#54EACB"/>
+    <text x="936" y="216" font-size="20" fill="#f4f9fe" font-weight="700" text-anchor="end">163,1</text>
+  </g>
+</svg>

@@ -45,12 +45,31 @@ class NemoTests(unittest.TestCase):
         self.assertEqual(cfg["nemochonk_dmtp5"], str(folder / prepare.DRAFT))
         self.assertNotEqual(Path(cfg["tokenizer"]), folder / "tokenizer")
         self.assertEqual(cfg["arch"], "nemochonk")
+        self.assertEqual(cfg["args"][cfg["args"].index("--ctx") + 1], "32768")
         self.assertEqual(cfg["user_args"][:2], ["--ram-gib", "10"])
         self.assertEqual(prepare.profile(folder, 14)["user_args"][:2], ["--ram-gib", "14"])
         manifest = json.loads(Path(prepare.__file__).with_name("files.json").read_text())
         self.assertEqual(len(set(n for n, _, _ in manifest)), len(manifest))
         self.assertIn(prepare.DRAFT, [entry[0] for entry in manifest])
         self.assertIn(prepare.MODEL, [entry[0] for entry in manifest])
+
+    def test_context_profiles(self):
+        folder = Path("/tmp/weights")
+        for ctx in (32768, 262144, 524288):
+            with self.subTest(ctx=ctx):
+                expected = prepare.profile(folder)
+                args = expected["args"]
+                args[args.index("--ctx") + 1] = str(ctx)
+                self.assertEqual(prepare.profile(folder, ctx=ctx), expected)
+
+    def test_invalid_context(self):
+        result = subprocess.run([sys.executable, prepare.__file__, "--ctx", "65536"],
+                                text=True, capture_output=True)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("--ctx", result.stderr)
+        self.assertIn("65536", result.stderr)
+        for choice in ("32768", "262144", "524288"):
+            self.assertIn(choice, result.stderr)
 
     def test_verify(self):
         with tempfile.TemporaryDirectory() as d:
