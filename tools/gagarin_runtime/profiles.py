@@ -2,6 +2,7 @@
 import json
 from pathlib import Path
 
+from . import hardware
 from .config import Config, managed_config, read_config
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -36,18 +37,18 @@ def nemo_filename(context, elastic):
     return f"runner-{context // 1024}k-grow.json" if elastic else "runner.json"
 
 
-def _qwen_profile(root, context):
+def _qwen_profile(root, context, device):
     weights = root / "models/qwen4"
     ud = (weights / "UD-IQ4_XS/trunk40.gguf").is_file()
     iq = (weights / "trunk40.gguf").is_file()
     if (iq and not ud) or (context == 32768 and (iq or not ud)):
         return "iq3-s"
-    if context != 32768 and (root / "build/qwen4-ampere/strata").is_file():
+    if context != 32768 and hardware.prefer_ampere(device) and (root / "build/qwen4-ampere/strata").is_file():
         return "ampere"
     return "builtin"
 
 
-def _nemo_profile(root, context, profile):
+def _nemo_profile(root, context, profile, device):
     if profile not in (None, "elastic", "auto"):
         raise ValueError("choose a NemoChonk profile from auto, elastic")
     prepared = root / "build/nemo"
@@ -55,7 +56,8 @@ def _nemo_profile(root, context, profile):
         context = 524288
     alternate = prepared / nemo_filename(context, True) if context else None
     if profile is None:
-        profile = "elastic" if context == 524288 or (alternate and alternate.is_file()) else "auto"
+        grow = context == 524288 or (alternate and alternate.is_file())
+        profile = "elastic" if grow and hardware.elastic_kv(device) else "auto"
     path = prepared / "runner.json"
     if profile == "elastic" and alternate and alternate.is_file():
         path = alternate
@@ -64,21 +66,25 @@ def _nemo_profile(root, context, profile):
     return profile, path, context
 
 
-def resolve_config(model, root, *, context=None, profile=None):
+def resolve_config(model, root, *, context=None, profile=None, device=None):
     """Resolve named presets. Plain commands with installed user JSONs bypass this path."""
     if context is not None and context not in CONTEXTS:
         raise ValueError(f"{model} supports --ctx 32k, 256k or 512k")
+    resident = None
     if model == "qwen4":
         files = CATALOG[model]["profiles"]
-        profile = profile or _qwen_profile(root, context)
+        if profile is None:
+            profile = _qwen_profile(root, context, device)
+            if profile == "ampere":
+                resident = hardware.kv_resident(device, context or 524288)
         if profile not in files:
             raise ValueError("choose a Qwen4 profile from " + ", ".join(files))
         if profile == "ampere" and context == 32768:
             raise ValueError("ampere reserves 128K KV positions. Use builtin or iq3-s for 32K")
         path = root / files[profile]
     elif model == "nemo":
-        profile, path, context = _nemo_profile(root, context, profile)
+        profile, path, context = _nemo_profile(root, context, profile, device)
     else:
         raise ValueError(f"{model} has no managed JSON profile")
     return managed_config(root, model, Config(path, profile, read_config(path)), context,
-                          sampling=server_sampling(model), elastic=profile == "elastic")
+                          sampling=server_sampling(model), elastic=profile == "elastic", resident=resident)

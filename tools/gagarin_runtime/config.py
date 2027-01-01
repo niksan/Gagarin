@@ -57,7 +57,7 @@ def option(args, *names):
     return result
 
 
-def managed_config(root, model, base, context, *, sampling, elastic=False):
+def managed_config(root, model, base, context, *, sampling, elastic=False, resident=None):
     key = "--ctx" if model == "nemo" else "--max-context"
     cfg = dict(base.data)
     args = list(cfg.get("args", []))
@@ -69,11 +69,20 @@ def managed_config(root, model, base, context, *, sampling, elastic=False):
             cfg[field] = str(root / cfg[field])
     if context is not None:
         args[args.index(key) + 1] = str(context)
+    if resident is not None:
+        if args.count("--kv-resident") != 1 or option(cfg.get("user_args", []), "--kv-resident"):
+            raise ValueError(f"expected a single --kv-resident in {base.path}")
+        args[args.index("--kv-resident") + 1] = str(resident)
     cfg.update(args=args, answer_room=False)
     cfg.setdefault("reasoning_effort", cfg.get("effort", "high"))
     cfg.setdefault("sampling", dict(sampling))
     if elastic:
         cfg.update(kv_resident=0, kv_grow=True)
+    return derive(root, model, base, cfg)
+
+
+def derive(root, model, base, cfg):
+    """Compute a private path now and write only when the server actually starts."""
     if cfg == base.data:
         return base
     digest = hashlib.sha256(json.dumps(cfg, sort_keys=True).encode()).hexdigest()[:16]

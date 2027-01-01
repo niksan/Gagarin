@@ -8,6 +8,8 @@ The launcher chooses a server and passes a profile. The server formats the reque
 |---|---|---|
 | Model IDs, weight names and sampling | [Profile catalog](../../profiles/) and [selection rules](../../tools/gagarin_runtime/profiles.py) | Check the effective profile with `--show-profile`. Keep user settings and prepared files intact. |
 | Server command and terminal banner | [Launcher](../../tools/gagarin_runtime/launch.py) and [renderer](../../tools/gagarin_runtime/banner.py) | Check `--dry-run` and shell invocation from another directory. |
+| GPU and KV selection | [Device discovery](../../tools/gagarin_runtime/hardware.py) | Test overrides, headroom thresholds and missing telemetry. |
+| Prefill calibration | [Launcher integration](../../tools/gagarin_runtime/autotune.py), [local probes](../../tools/gagarin_runtime/probe.py), [decision and cache](../../tools/gagarin_runtime/calibration.py) | Change the cache version when the inputs or decision rules change. Verify both pairs and the pooled result. |
 | Qwen4 and NCX builds | [Build driver](../../tools/backends/build.py) and [dependency lock](../../tools/backends/strata.lock.json) | Verify the pin and patch. Each backend gets an isolated source tree. |
 | Model-specific GEN keys | [Sampler](../../terminal/serve/server_parts/sampling.py) | Test every dialect, including the split parser. |
 | Request and cache statistics | [Request accounting](../../terminal/serve/server_parts/core.py), [cache log](../../terminal/serve/server_parts/conversation_cache.py), [Prometheus](../../terminal/serve/prometheus.py) | Keep native continuations separate from HTTP request counts. The two Prometheus formats use distinct metric names. |
