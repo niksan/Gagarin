@@ -1,37 +1,129 @@
-# Gagarin
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/media/gagarin-wordmark-dark.svg">
+    <img src="docs/media/gagarin-wordmark-light.svg" width="430" alt="Gagarin">
+  </picture>
+</p>
+<h3 align="center">Local LLM inference on a single RTX 3090</h3>
+<p align="center"><a href="#why-gagarin">Why Gagarin</a> · <a href="#install">Install</a> · <a href="#models">Models</a> · <a href="#api">API</a> · <a href="#benchmarks">Benchmarks</a> · <a href="#hardware">Hardware</a></p>
+<p align="center">
+  <img src="docs/media/gagarin-nvidia.svg" alt="NVIDIA SM 86">
+  <img src="docs/media/gagarin-cuda.svg" alt="CUDA 13.4">
+  <img src="docs/media/gagarin-linux.svg" alt="Linux x86_64">
+  <a href="LICENSE"><img src="docs/media/gagarin-license.svg" alt="MIT License"></a>
+</p>
+<p align="center"><b>English</b> · <a href="README.ru.md">Русский</a></p>
 
-[Русский](README.ru.md) · [Muse GGUF](docs/muse-3090/guide.md) · [Qwen4 weight preparation](QWEN.md) · [License](LICENSE)
+**Run Muse Glimmer 1.5 30B or Qwen4-35B-A3B locally on a 24 GB GPU.** Gagarin pairs GGUF weights with DFlash-2 and exposes an OpenAI-compatible chat API. With the default model paths, start with `./gagarin muse` or `./gagarin qwen4`.
 
-Gagarin is an independent local inference project for **Muse Glimmer 1.5 30B** and **Qwen4-35B-A3B**. The first target is a single NVIDIA RTX 3090 on Linux. Gagarin keeps the Strata engine interfaces and model IDs so existing clients can use the same API.
+## Why Gagarin
 
-## Run Muse
+- **Long documents.** Muse starts with a 512K window and INT8 KV. Use `--cache-prompt-ids` when you keep the same document and change the question.
+- **Two Qwen4 profiles.** The first shard takes 15.47 GiB for GSQ-RCO IQ3_S or 19.11 GiB for UD-IQ4_XS. Both share the same 10.73 GiB n-gram table.
+- **Measured on real requests.** Muse processed **2,096 input tokens/s** and generated **246.4 tokens/s** across three LongBench v2 examples and two Python problems. [How we measured](#benchmarks)
 
-Use Python 3.12, a C++20 compiler with OpenMP, CMake, CUDA Toolkit 13, and OpenSSL development headers. From the project root run
+## Install
+
+On Linux x86_64, install the [build dependencies](#hardware) and run these commands once. Then build just the model you want below.
 
 ```bash
+git clone https://github.com/niksan/Gagarin.git gagarin
+cd gagarin
 python3.12 -m venv .venv
-.venv/bin/python -m pip install -r terminal/requirements.txt tokenizers==0.22.2
-cmake -S engine/src/glimmer15 -B build/muse -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=86 -DGLIMMER_GGUF=ON
-cmake --build build/muse --target runner -j3
-./gagarin muse --model-dir /path/to/muse
+source .venv/bin/activate
+python -m pip install -r terminal/requirements.txt tokenizers==0.22.2 huggingface_hub
 ```
 
-The [Muse model directory](docs/muse-3090/guide.md#iq3_s) must contain `packed-int4/`, `Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf` and `dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf`. The default path is `~/.local/share/gagarin/muse`. The profile uses one GPU, DFlash-2, INT8 KV, adaptive prefill, fast tree attention and a 524,288-token capacity. Use `--max-ctx` for a smaller window. The optional CPU vision encoder needs its own dependencies and weights.
+## Models
 
-The local API is at `http://127.0.0.1:8080/v1`. The Muse model ID is `muse-glimmer`. Use `--dry-run` to see the command or Ctrl+C to stop the server.
+Run one model at a time. Stop it with Ctrl+C before switching. The commands below assume the project root and an active virtual environment.
 
-## Run Qwen4
+<details>
+<summary><img src="docs/media/models/meta.svg" width="22" alt="" align="middle"> &nbsp;<b>Meta Muse Glimmer 1.5 30B</b> · IQ3_S · 512K</summary>
+
+**[Weights](https://huggingface.co/alesha-pro/Muse-Glimmer-1.5-30B-Uncensored-Strata)** · [Model terms](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) · [Context and memory](docs/muse-3090/guide.md#memory)
+
+Build the runner for SM86.
 
 ```bash
-cmake -S engine -B build/qwen4 -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86 -DSTRATA_GEOMETRY=q4_lite -DSTRATA_WINDOW_MAX_T=64
-cmake --build build/qwen4 --target strata -j3
-./gagarin qwen4 --config /path/to/qwen4.json --port 8081
+cmake -S engine/src/glimmer15 -B build/muse -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_CUDA_ARCHITECTURES=86 -DGLIMMER_GGUF=ON
+cmake --build build/muse --target runner -j3
 ```
 
-The JSON profile selects the `build/qwen4/strata` executable, arguments, working directory and tokenizer. The default profile is `~/.config/gagarin/qwen4.json`. Supply local weights, including the matching n-gram shard. See [QWEN.md](QWEN.md) for inherited model preparation tools.
+For a new text installation, download the target, draft and tokenizer (about 15.1 GB). If you already have both GGUF files and the `packed-int4/` tokenizer directory together, skip the download and point `--model-dir` to their parent directory.
 
-## Project history
+```bash
+hf download alesha-pro/Muse-Glimmer-1.5-30B-Uncensored-Strata \
+  "gsq-rco-gguf/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf" \
+  "gsq-rco-gguf/dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf" \
+  packed-int4/tokenizer.json packed-int4/tokenizer_config.json \
+  packed-int4/chat_template.jinja packed-int4/config.json \
+  packed-int4/processor_config.json --local-dir models/muse
+ln -s ../packed-int4 models/muse/gsq-rco-gguf/packed-int4
+./gagarin muse --model-dir models/muse/gsq-rco-gguf
+```
 
-Gagarin starts from [niksan/Strata](https://github.com/niksan/Strata/tree/9a60cdd5e) plus seven local commits through `5e037986b`. The original sources include [Niko1221/Strata](https://github.com/Niko1221/Strata) and [alesha-pro/Strata](https://github.com/alesha-pro/Strata). Experimental GPU changes are compared with fixed inputs and checked for output parity. Historical Strata documentation, desktop packages, URLs and benchmark results describe their respective projects.
+The default directory is `~/.local/share/gagarin/muse`. To reduce the window, add `--max-ctx 131072`. The [CPU image encoder](engine/src/glimmer15/runner/README.md) needs additional weights and Python packages.
 
-The code retains its [MIT notices](notices/) and [Glimmer license](engine/src/glimmer15/LICENSE). Model weights have separate terms.
+</details>
+
+<details>
+<summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen4-35B-A3B</b> · IQ3_S / UD-IQ4_XS · 32K</summary>
+
+**[GSQ-RCO weights](https://huggingface.co/alesha-pro/Qwen4-35B-A3B-GSQ-RCO-Uncensored-GGUF)** · [Unsloth Dynamic](https://huggingface.co/alesha-pro/Qwen4-35B-A3B-Uncensored-GGUF) · [Server profile](docs/gagarin/qwen4.json)
+
+Build the Qwen4 engine. Its executable retains the name `strata` for compatibility. The IQ3_S example downloads about 28.4 GB and needs roughly 18 GB more for the prepared model.
+
+```bash
+cmake -S engine -B build/qwen4 -DCMAKE_BUILD_TYPE=Release \
+  -DSTRATA_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86 \
+  -DSTRATA_GEOMETRY=q4_lite -DSTRATA_WINDOW_MAX_T=64
+cmake --build build/qwen4 --target strata -j3
+
+hf download alesha-pro/Qwen4-35B-A3B-GSQ-RCO-Uncensored-GGUF \
+  Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf \
+  ngram/Qwen4-35B-A3B-ngram-IQ4_NL.gguf \
+  dflash2-q4_0-sel4.pack expert-profile-40x256.bin --local-dir models/qwen4
+python terminal/tools/qwen4_split_gguf.py \
+  --gguf models/qwen4/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf \
+  --out models/qwen4/trunk40.gguf
+python terminal/tools/iq_pack.py --gguf models/qwen4/trunk40.gguf \
+  --out models/qwen4/pack --compat-bf16
+./gagarin qwen4 --config docs/gagarin/qwen4.json --port 8081
+```
+
+To reuse an existing installation, point `--config` at a local profile. Keep the matching trunk and pack together. The default profile is `~/.config/gagarin/qwen4.json`.
+
+</details>
+
+## API
+
+For Muse use `http://127.0.0.1:8080/v1` and `muse-glimmer`. The Qwen4 example uses port `8081` and `qwen4-35b-a3b`. Check the active model with `GET /v1/models`.
+
+```bash
+curl -sS http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"muse-glimmer","messages":[{"role":"user","content":"17 + 25?"}],"temperature":0}'
+```
+
+## Benchmarks
+
+![Muse on RTX 3090. Prefill 2,096 tok/s, generation 246.4 tok/s, runner startup 6.95 s.](docs/media/gagarin.svg)
+
+The [engine in the first Gagarin build](https://github.com/niksan/Gagarin/commit/5e037986b2cf292c20b9de53e38feb659ea79e66) ran each set twice with DFlash-2 and no prefix reuse. Each run processed 165,824 input tokens and generated 10,084 tokens. The longest input was 117,374 tokens. **512K is the configured capacity.** Startup is the median of four new processes with a warm file cache.
+
+| Muse workload | Cases | Correct |
+|---|---:|---:|
+| LongBench v2 | 3 | 1 |
+| Python | 2 | 2 |
+
+These five cases measure runtime on a fixed workload. They are too few to rank model quality. [Per-request measurements](docs/gagarin/muse-3090.csv) · [Method](docs/gagarin/benchmarks.md) · [Earlier Strata tests](docs/muse-3090/benchmarks.md)
+
+## Hardware
+
+Tested on Ubuntu 26.04, RTX 3090 24 GB, Ryzen 5 3600, 32 GB RAM and CUDA 13.4. Use a matching NVIDIA driver, CUDA Toolkit 13 with `nvcc`, Git, CMake 3.20+, a C++20 compiler with OpenMP, OpenSSL headers and Python 3.12 with `venv`.
+
+## Credits
+
+Gagarin is an independent project built on [niksan/Strata](https://github.com/niksan/Strata), [alesha-pro/Strata](https://github.com/alesha-pro/Strata) and [Niko1221/Strata](https://github.com/Niko1221/Strata). Older guides and desktop installers refer to Strata. [MIT license](LICENSE) · [Glimmer license](engine/src/glimmer15/LICENSE) · [Third-party notices](notices/)

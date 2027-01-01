@@ -1,7 +1,8 @@
 # Model logos
 
-Small Qwen and Hunyuan marks from [LobeHub Icons](https://github.com/lobehub/lobe-icons), used to identify model families. Qwen downloaded 23 October 2026, Hunyuan 22 November 2026; SVG artwork is unchanged.
+Small Meta, Qwen and Hunyuan marks from [LobeHub Icons](https://github.com/lobehub/lobe-icons), used to identify model families. Qwen downloaded 23 October 2026, Hunyuan 22 November 2026; SVG artwork is unchanged.
 
+- [Meta source](https://github.com/lobehub/lobe-icons/blob/master/packages/static-svg/icons/meta-color.svg), distributed with [Tundra v0.3.1](https://github.com/alesha-pro/Tundra/blob/v0.3.1/docs/media/models/meta.svg)
 - [Qwen source](https://github.com/lobehub/lobe-icons/blob/master/packages/static-svg/icons/qwen-color.svg)
 - [Hunyuan source](https://github.com/lobehub/lobe-icons/blob/master/packages/static-svg/icons/hunyuan-color.svg)
 

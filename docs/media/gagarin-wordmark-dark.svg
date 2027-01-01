@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="946" height="180" viewBox="0 0 946 180" role="img" aria-labelledby="name">
+  <title id="name">Gagarin</title>
+  <defs>
+    <linearGradient id="flight" x1="0" y1="1" x2="0.88" y2="0">
+      <stop stop-color="#569AEF"/><stop offset="1" stop-color="#54EACB"/>
+    </linearGradient>
+    <path id="g" d="M92 29H68Q65 19 47 19H42Q23 19 23 43V49Q23 72 43 72H51Q68 72 70 56H46V39H93V51Q93 92 52 92H40Q0 92 0 48V44Q0 0 42 0H50Q88 0 92 29Z"/>
+    <path id="a" fill-rule="evenodd" d="M0 92 39 0H68L107 92H82L75 75H31L24 92ZM38 57H68L53 20Z"/>
+  </defs>
+  <g transform="translate(6 0)">
+    <path fill="url(#flight)" d="M168 61C153 33 125 17 96 19A72 72 0 0 0 25 91Q26 113 37 129L59 110Q55 100 55 91A43 43 0 0 1 98 48Q121 48 132 64Z"/>
+    <path fill="url(#flight)" d="M178 78H108L84 103H141Q132 133 98 133Q83 133 72 126L48 144A72 72 0 0 0 171 102Z"/>
+    <path fill="#E5F3FA" d="M75 61 118 68 108 75 58 79ZM193 21 148 72 122 73 135 57Q88 112 6 152Q87 98 126 48L103 43Z"/>
+    <path fill="#54EACB" d="M193 21 135 57 122 73 148 72Z"/>
+    <path fill="#E5F3FA" d="M26 26Q28 39 40 41Q28 43 26 56Q24 43 12 41Q24 39 26 26Z"/>
+  </g>
+  <g transform="translate(248 44) skewX(-7)" fill="#E5F3FA">
+    <use xlink:href="#g"/>
+    <use xlink:href="#a" x="98"/>
+    <use xlink:href="#g" x="210"/>
+    <use xlink:href="#a" x="308"/>
+    <path transform="translate(426 0)" fill-rule="evenodd" d="M0 92V0H55Q89 0 89 31Q89 51 71 59L94 92H66L47 63H23V92ZM23 19V44H53Q66 44 66 31Q66 19 53 19Z"/>
+    <path d="M536 0H559V92H536Z" fill="#54EACB"/>
+    <path d="M581 92V0H605L652 56V0H674V92H650L603 36V92Z"/>
+  </g>
+</svg>
