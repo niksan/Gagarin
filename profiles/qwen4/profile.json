@@ -1,0 +1,9 @@
+{
+  "model": "qwen4-35b-a3b",
+  "sampling": {"temperature": 0.6, "top_p": 0.95, "top_k": 20},
+  "profiles": {
+    "iq3-s": "docs/gagarin/qwen4.json",
+    "builtin": "docs/gagarin/qwen4-ud-iq4-xs-512k.json",
+    "ampere": "docs/gagarin/qwen4-ud-iq4-xs-512k-ampere.json"
+  }
+}

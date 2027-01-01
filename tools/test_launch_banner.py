@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 import runpy
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -22,7 +23,8 @@ class LaunchBannerTests(unittest.TestCase):
     def launch(self, *args, tty=True, cols=80, **env):
         out = Terminal() if tty else io.StringIO()
         settings = {"TERM": "xterm-256color", "COLORTERM": "truecolor", "COLUMNS": str(cols)}
-        with patch.dict(os.environ, {**settings, **env}, clear=True), \
+        with tempfile.TemporaryDirectory() as home, \
+             patch.dict(os.environ, {"HOME": home, "USERPROFILE": home, **settings, **env}, clear=True), \
              patch.object(sys, "stdout", out), patch.object(sys, "argv", [str(LAUNCHER), *args]), \
              patch.object(Path, "is_file", return_value=True), patch.object(os, "execv") as execute:
             runpy.run_path(str(LAUNCHER), run_name="__main__")

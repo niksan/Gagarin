@@ -1,0 +1,9 @@
+{
+  "model": "muse-glimmer",
+  "sampling": {"temperature": 1.0, "top_p": 0.95, "top_k": 64},
+  "target": "Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf",
+  "draft": "dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf",
+  "context": 524288,
+  "args": ["--kv-type", "int8", "--draft-pair-scale", "0.5",
+           "--fast-tree-attention", "--adaptive-prefill", "--vision-device", "cpu"]
+}

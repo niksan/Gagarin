@@ -8,11 +8,17 @@ import subprocess
 import sys
 import tempfile
 
-ROOT = Path(__file__).resolve().parents[2]
+if __package__ == "tools.nemo":
+    from ..gagarin_runtime.profiles import CONTEXTS, NEMO, ROOT, nemo_filename, parse_context, server_sampling
+else:
+    if not __package__:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from gagarin_runtime.profiles import CONTEXTS, NEMO, ROOT, nemo_filename, parse_context, server_sampling
+
 BUILD = ROOT / "build/nemo"
 TERMINAL = BUILD / "source/terminal"
-MODEL = "NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_XXS.gguf"
-DRAFT = "NemoChonk-Nano-95B-A7B-DMTP5.strata"
+MODEL = NEMO["target"]
+DRAFT = NEMO["draft"]
 
 
 def verify(folder, manifest):
@@ -29,7 +35,7 @@ def verify(folder, manifest):
 def profile(folder, ram_gib=10, ctx=32768, *, kv_grow=False):
     cfg = {
         "answer_room": False,
-        "model_name": "nemochonk-gsq-rco-iq2_xxs",
+        "model_name": NEMO["model"],
         "arch": "nemochonk", "family": "nemochonk",
         "exe": str(BUILD / "ncx"), "cwd": str(TERMINAL),
         "tokenizer": str(BUILD / "tokenizer"), "log": str(BUILD / "server.log"),
@@ -38,7 +44,7 @@ def profile(folder, ram_gib=10, ctx=32768, *, kv_grow=False):
                  "--conversation-cache-mib", "0"],
         "nemochonk_dmtp5": str(folder / DRAFT),
         "reasoning_effort": "high",
-        "sampling": {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005},
+        "sampling": server_sampling("nemo"),
         "user_args": ["--ram-gib", str(ram_gib), "--vram-reserve-mib", "768"],
     }
     if kv_grow:
@@ -49,14 +55,14 @@ def profile(folder, ram_gib=10, ctx=32768, *, kv_grow=False):
 
 
 def profile_path(ctx, kv_grow):
-    return BUILD / (f"runner-{ctx // 1024}k-grow.json" if kv_grow else "runner.json")
+    return BUILD / nemo_filename(ctx, kv_grow)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model-dir", type=Path, default=ROOT / "models/nemo")
-    parser.add_argument("--ctx", type=int, choices=(32768, 262144, 524288), default=32768,
-                        help="context window in tokens (default 32768)")
+    parser.add_argument("--ctx", type=parse_context, choices=CONTEXTS, default=32768,
+                        help="context window in tokens or K units (default 32k)")
     parser.add_argument("--kv-grow", action="store_true",
                         help="write a separate profile with on-demand KV allocation in VRAM")
     parser.add_argument("--ram-gib", type=int, choices=(10, 14), default=10,
