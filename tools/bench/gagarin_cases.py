@@ -1,0 +1,222 @@
+"""Prepare, run or grade the fixed Gagarin suites. See docs/gagarin/test-suites.md."""
+import argparse
+import hashlib
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parents[2]
+CATALOG = json.loads((ROOT / "docs/gagarin/suites.json").read_bytes())
+DATA = Path(os.environ.get("GAGARIN_BENCH_DATA", Path.home() / ".local/share/gagarin/benchmarks"))
+MODELS = {"muse": "muse-glimmer", "qwen4": "qwen4-35b-a3b", "nemo": "nemochonk-gsq-rco-iq2_xxs"}
+SYSTEM = "Ты опытный Python-разработчик."
+SUFFIX = ("\n\nНапиши решение на Python 3, только стандартная библиотека. В ответе дай один блок кода ```python "
+          "с полной реализацией `{ep}` и нужными импортами. Без тестов и примеров запуска.")
+
+
+def checked(folder, name):
+    path = folder / name
+    with path.open("rb") as f:
+        if hashlib.file_digest(f, "sha256").hexdigest() != CATALOG["sha256"][name]:
+            raise ValueError(f"{name}: SHA-256 mismatch, see docs/gagarin/test-suites.md")
+    return path
+
+
+def messages(task, template=None):
+    if template is None:
+        text = task["prompt"] + SUFFIX.format(ep=task["entry_point"])
+        return [{"role": "system", "content": SYSTEM}, {"role": "user", "content": text}]
+    text = template.replace("$DOC$", task["context"].strip()).replace("$Q$", task["question"].strip())
+    for letter in "ABCD":
+        text = text.replace("$C_" + letter + "$", task["choice_" + letter].strip())
+    return [{"role": "user", "content": text}]
+
+
+def load_cases(names, folder):
+    cases = {}
+    if set(names) & CATALOG["python"].keys():
+        for file in ("high.json", "extra32.json"):
+            for row in json.loads(checked(folder, file).read_bytes()):
+                name = row["id"]
+                if name in names:
+                    if row["entry_point"] != CATALOG["python"][name]:
+                        raise ValueError(f"{name}: wrong entry point")
+                    cases[name] = (messages(row), row)
+    lb = set(names) & CATALOG["longbench"].keys()
+    if lb:
+        template = checked(folder, "0shot.txt").read_text(encoding="utf-8")
+        # Only parse selected records in the pinned pretty-printed 444 MiB array.
+        by_index = {CATALOG["longbench"][name]["idx"]: name for name in lb}
+        index = -1
+        with checked(folder, "data.json").open(encoding="utf-8") as data:
+            for line in data:
+                if line.rstrip() == "  {":
+                    index += 1
+                    if index in by_index:
+                        record = [line]
+                elif index in by_index:
+                    record.append(line)
+                    if line.rstrip() in ("  },", "  }"):
+                        name = by_index.pop(index)
+                        row = json.loads("".join(record).rstrip().rstrip(","))
+                        if row["_id"] != CATALOG["longbench"][name]["id"]:
+                            raise ValueError(f"{name}: wrong LongBench ID")
+                        cases[name] = (messages(row, template), row)
+                        if not by_index:
+                            break
+    if missing := set(names) - cases.keys():
+        raise ValueError(f"Missing cases: {sorted(missing)}")
+    return {name: cases[name] for name in names}
+
+
+def request(model, suite, key, prompt):
+    # Reuse the same user text. Model-specific chat formatting belongs to the server.
+    body = dict(model=MODELS[model], messages=prompt, stream=False, prefix_cache=False,
+                reasoning_effort="high", seed=42, temperature=0, top_p=1, top_k=1)
+    if model == "muse" and suite != "common-3":
+        body.update(temperature=1, top_p=0.95, top_k=64)
+    if model == "nemo":
+        body.update(top_k=0, min_p=0.005)
+    if suite not in ("dialogue-19", "agent-20", "python-40") or model != "muse":
+        body["max_tokens"] = ({"muse": 16384, "qwen4": 4608, "nemo": 8192}[model]
+                              if key in CATALOG["longbench"] else 16384)
+    return body
+
+
+def run(body, port):
+    # Never send the local corpus to a proxy, remote host or redirect.
+    server = http.client.HTTPConnection("127.0.0.1", port, timeout=1800)
+    try:
+        start = time.monotonic()
+        server.request("POST", "/v1/chat/completions", json.dumps(body).encode(),
+                       {"Content-Type": "application/json"})
+        response = server.getresponse()
+        if response.status != 200:
+            raise RuntimeError(f"Local server returned HTTP {response.status}: {response.read(300)!r}")
+        data = json.loads(response.read())
+        wall = time.monotonic() - start
+    finally:
+        server.close()
+    if data.get("model") != body["model"]:
+        raise ValueError(f"Expected {body['model']}, received {data.get('model')!r}")
+    choice = data["choices"][0]
+    return {"content": choice["message"].get("content") or "", "finish": choice["finish_reason"],
+            "model": data.get("model"), "usage": data["usage"], "timings": data.get("timings"),
+            "wall_s": wall, "parameters": {k: v for k, v in body.items() if k != "messages"}}
+
+
+def answer_letter(text):
+    text = text.replace("*", "")
+    match = re.search(r"The correct answer is \(([A-D])\)", text) or re.search(r"The correct answer is ([A-D])", text)
+    return match[1] if match else None
+
+
+def solution(text, entry):
+    blocks = re.findall(r"```(?:python|py)?[ \t]*\n(.*?)```", text, re.S | re.I)
+    signature = re.compile(r"\b(def|class)\s+" + re.escape(entry) + r"\b")
+    return next((block for block in reversed(blocks) if signature.search(block)), None)
+
+
+def sandbox(task, code, seed=None):
+    # No host execution fallback. The solution sees only the system runtime and the test file.
+    name = task["entry_point"]
+    if not name.isidentifier():
+        raise ValueError("Invalid entry point")
+    with tempfile.TemporaryDirectory() as work, tempfile.TemporaryFile() as output:
+        file = Path(work) / "test.py"
+        file.write_text(code + "\n\n" + task["tests"] + f'\n\ncheck({name})\nprint("PASS")\n', encoding="utf-8")
+        env = {"LANG": "C.UTF-8", "PATH": "/usr/bin:/bin"}
+        if seed is not None:
+            env["PYTHONHASHSEED"] = str(seed)
+        command = [
+            "/usr/bin/bwrap", "--unshare-all", "--die-with-parent", "--new-session", "--cap-drop", "ALL",
+            "--ro-bind", "/usr", "/usr", "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
+            "--symlink", "usr/bin", "/bin", "--proc", "/proc", "--dev", "/dev", "--size", "16777216",
+            "--tmpfs", "/tmp", "--ro-bind", str(file), "/test.py", "--chdir", "/tmp",
+            "/usr/bin/prlimit", "--as=536870912:536870912", "--cpu=20:20", "--nproc=32:32",
+            "--fsize=1048576:1048576", "--nofile=64:64", "--core=0:0", "--",
+            "/usr/bin/python3", "-ISB" if seed is None else "-sPSB", "/test.py",
+        ]
+        try:
+            proc = subprocess.run(command, env=env, stdin=subprocess.DEVNULL, stdout=output,
+                                  stderr=subprocess.STDOUT, timeout=30)
+        except subprocess.TimeoutExpired:
+            return False
+        output.seek(0)
+        log = output.read(1048576)
+        if log.startswith((b"bwrap:", b"prlimit:")):
+            raise RuntimeError(log[:300].decode(errors="replace"))
+        return proc.returncode == 0 and log.strip().splitlines()[-1:] == [b"PASS"]
+
+
+def grade(task, result, strict):
+    if result["finish"] != "stop":
+        return False
+    if "answer" in task:
+        return answer_letter(result["content"]) == task["answer"]
+    code = solution(result["content"], task["entry_point"])
+    if not code or not sandbox(task, code):
+        return False
+    return not strict or all(sandbox(task, code, seed) for seed in range(16))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("suite", choices=CATALOG["suites"])
+    parser.add_argument("--data", type=Path, default=DATA)
+    parser.add_argument("--model", choices=MODELS)
+    parser.add_argument("--port", type=int, default=8080)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--export", type=Path, help="write messages to a new JSONL file")
+    mode.add_argument("--run", type=Path, help="send to a local server and save responses in a new directory")
+    mode.add_argument("--grade", type=Path, help="grade saved answers, running generated Python only in bubblewrap")
+    args = parser.parse_args()
+    names = CATALOG["suites"][args.suite]
+    if not any((args.export, args.run, args.grade)):
+        print(" ".join(names))
+        return
+    if args.run and (not args.model or not 1 <= args.port <= 65535):
+        parser.error("--run requires --model and a valid port")
+    long_cases = (set(names) & CATALOG["longbench"].keys()) - {"a07", "a02"}
+    if args.run and args.model != "muse" and long_cases:
+        parser.error("Use Muse for long histories in the stock profiles. Never truncate a prompt.")
+    os.umask(0o077)
+    try:
+        cases = load_cases(names, args.data)
+    except (OSError, ValueError) as exc:
+        parser.error(f"{exc}. See docs/gagarin/test-suites.md")
+    if args.export:
+        with args.export.open("x", encoding="utf-8") as out:
+            for name, (prompt, _) in cases.items():
+                print(json.dumps({"id": name, "messages": prompt}, ensure_ascii=False), file=out)
+        return
+    if args.run:
+        args.run.mkdir(parents=True, exist_ok=False)
+    passed = 0
+    for name, (prompt, task) in cases.items():
+        digest = hashlib.sha256(json.dumps(prompt, ensure_ascii=False).encode()).hexdigest()
+        file = (args.run or args.grade) / (name + ".json")
+        if args.run:
+            result = run(request(args.model, args.suite, name, prompt), args.port)
+            result.update(id=name, suite=args.suite, messages_sha256=digest)
+            file.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+            print(name, result["finish"], result["usage"]["completion_tokens"], flush=True)
+        else:
+            result = json.loads(file.read_bytes())
+            if (result["id"], result["suite"], result["messages_sha256"]) != (name, args.suite, digest):
+                raise ValueError(f"{name}: different case, suite or prompt")
+            ok = grade(task, result, args.suite == "python-40")
+            print(name, "PASS" if ok else "FAIL", flush=True)
+            passed += ok
+    if args.grade:
+        print(f"Passed {passed}/{len(cases)}")
+        return int(passed != len(cases))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -36,6 +36,8 @@ python -m pip install -r terminal/requirements.txt tokenizers==0.22.2 huggingfac
 
 ## Модели
 
+Посмотреть ракету в терминале без загрузки модели можно командой `./gagarin muse --banner`.
+
 Раскройте раздел, чтобы скачать веса и запустить модель. Перед сменой модели на одной видеокарте остановите сервер сочетанием Ctrl+C.
 
 <details><summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen4-35B-A3B</b></summary>
@@ -143,6 +145,8 @@ curl -sS http://127.0.0.1:8080/v1/chat/completions \
 ```
 
 ## Замеры
+
+Для сравнения сборок используйте [наборы LongBench v2 и Python](docs/gagarin/test-suites.md). Начните с `common-3` для всех трёх моделей.
 
 ![Muse на RTX 3090. Префилл 2 096 ток/с, генерация 246,4 ток/с, запуск движка 6,95 с.](docs/media/gagarin-ru.svg)
 

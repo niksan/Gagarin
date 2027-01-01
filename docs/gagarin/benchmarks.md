@@ -1,6 +1,6 @@
 # Muse Glimmer 1.5 on RTX 3090
 
-[English README](../../README.md) · [Русский](#русский) · [CSV](muse-3090.csv)
+[English README](../../README.md) · [Русский](#русский) · [CSV](muse-3090.csv) · [Test suites and commands](test-suites.md)
 
 The banner summarizes two runs of the inference code at [5e037986b](https://github.com/niksan/Gagarin/commit/5e037986b2cf292c20b9de53e38feb659ea79e66), the checked-in baseline for Gagarin. Measured on 1 January 2027 on Ubuntu 26.04, Ryzen 5 3600, 32 GB RAM, one RTX 3090 24 GB and CUDA 13.4. The power limit was 390 W.
 
@@ -23,6 +23,8 @@ The [LongBench v2](https://huggingface.co/datasets/zai-org/LongBench-v2) example
 - Startup was measured separately from launching a new runner to its ready signal. With eight OpenMP threads and a warm filesystem cache, four launches took 6.955, 6.939, 6.958 and 6.938 seconds. The median was 6.947 seconds.
 
 ## Русский
+
+[Как повторить тесты LongBench v2 и Python](test-suites.md) · [Имена заданий и контрольные суммы](suites.json)
 
 Баннер показывает два прогона кода [5e037986b](https://github.com/niksan/Gagarin/commit/5e037986b2cf292c20b9de53e38feb659ea79e66), который вошёл в первую сборку Gagarin. Измерения выполнены 1 января 2027 года на Ubuntu 26.04, Ryzen 5 3600, 32 ГБ RAM, одной RTX 3090 24 ГБ и CUDA 13.4. Лимит мощности — 390 Вт.
 

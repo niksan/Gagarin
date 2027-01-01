@@ -1,5 +1,7 @@
 # Gagarin
-This independent project focuses on the shared inference engine, Qwen4 and Muse Glimmer 1.5. Start with README.md and README.ru.md. Keep the existing model IDs and wire protocol compatible. Preserve license notices. Use isolated branches for performance changes. Measure prefill and generation separately and compare IDs and logits on fixed inputs. Report the scope of each measurement.
+This independent project focuses on the shared inference engine, Qwen4, Muse Glimmer 1.5 and Mistral 5 NemoChonk Nano. Start with README.md and README.ru.md. Keep the existing model IDs and wire protocol compatible. Preserve license notices. Use isolated branches for performance changes. Measure prefill and generation separately and compare IDs and logits on fixed inputs. Report the scope of each measurement.
+
+For performance comparisons, use [the Gagarin benchmark protocol](docs/gagarin/test-suites.md) and [the pinned suites](docs/gagarin/suites.json). Start with `common-3` unless another workload is requested. Keep the local Python tests, solutions, model outputs and LongBench documents out of Git. Grade generated code only in an isolated sandbox. Distinguish short timing probes from completed answers.
 
 ## Historical Strata guidance
 The following material describes the parent project. Its published releases and update channels belong to Strata. For Gagarin, use the local checkout and local builds.

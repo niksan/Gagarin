@@ -36,6 +36,8 @@ python -m pip install -r terminal/requirements.txt tokenizers==0.22.2 huggingfac
 
 ## Models
 
+Run `./gagarin muse --banner` to preview the terminal rocket without loading a model.
+
 Expand a model to download its weights and start the server. On a single GPU, stop the running server with Ctrl+C before switching models.
 
 <details><summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen4-35B-A3B</b></summary>
@@ -143,6 +145,8 @@ curl -sS http://127.0.0.1:8080/v1/chat/completions \
 ```
 
 ## Benchmarks
+
+Compare builds with the [LongBench v2 and Python test suites](docs/gagarin/test-suites.md). Start with `common-3` for all three models.
 
 ![Muse on RTX 3090. Prefill 2,096 tok/s, generation 246.4 tok/s, runner startup 6.95 s.](docs/media/gagarin.svg)
 
