@@ -1,5 +1,7 @@
 """Check the optional Ampere backend without downloading or starting a model."""
 import json
+import os
+import shutil
 from pathlib import Path
 import subprocess
 import unittest
@@ -35,7 +37,16 @@ class AmpereProfile(unittest.TestCase):
             self.assertEqual(fast[key], default[key])
 
     def test_build_script(self):
-        subprocess.run(["bash", "-n", ROOT / "tools/qwen4/build-ampere.sh"], check=True)
+        # Windows can resolve bare "bash" to the WSL launcher without a distribution.
+        bash = "bash"
+        git = shutil.which("git")
+        if os.name == "nt" and git:
+            git_root = Path(git).resolve().parents[1]
+            for folder in (git_root / "bin", git_root / "usr/bin"):
+                if (folder / "bash.exe").is_file():
+                    bash = str(folder / "bash.exe")
+                    break
+        subprocess.run([bash, "-n", "tools/qwen4/build-ampere.sh"], cwd=ROOT, check=True)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,7 @@
 import './helpers/isolate-profile.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -93,6 +94,11 @@ test('headless CDP visual browser opens staged HTML, snapshots @eN refs, glides 
   const port = server.address().port;
   manager = createVisualBrowserManager({
     hostPort: () => port,
+    // On macOS runners Chrome can wait for the login Keychain on first navigation.
+    // Use a mock only for this test's disposable profile.
+    spawnImpl: process.platform === 'darwin'
+      ? (file, args, options) => spawn(file, ['--use-mock-keychain', ...args], options)
+      : undefined,
     publish: ev => events.push(ev),
     animationDelayMs: 10,
   });
