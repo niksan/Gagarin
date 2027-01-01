@@ -336,6 +336,7 @@ export function createVisualBrowserManager({
   forbiddenPorts = () => [],
   publish = () => {},
   findBrowserImpl = findBrowser,
+  spawnImpl = spawn,
   searcher = createDuckDuckGoSearch(),
   animationDelayMs = 560,
   maxSessions = MAX_SESSIONS,
@@ -438,7 +439,7 @@ export function createVisualBrowserManager({
       '--disable-gpu-sandbox',
       'about:blank',
     ];
-    const proc = spawn(found.path, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    const proc = spawnImpl(found.path, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
     sess.proc = proc;
     sess.browserLog = '';                                  // the end of what the browser printed: said with a navigation that timed out
     proc.stderr.on('data', chunk => { sess.browserLog = (sess.browserLog + chunk.toString('utf8')).slice(-2000); });
