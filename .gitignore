@@ -127,3 +127,9 @@ node_modules/
 
 # scratch folder of local audit scripts (never committed)
 _tmp_audit/
+
+# Local Gagarin weights and recordings
+*.gguf
+*.safetensors
+*.pack
+/gagarin.local.json

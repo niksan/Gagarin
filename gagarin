@@ -1,0 +1,62 @@
+#!/usr/bin/env python3
+"""Start a local Gagarin API using the project's own code and model profile."""
+import argparse
+import os
+from pathlib import Path
+import shlex
+import sys
+
+ROOT = Path(__file__).resolve().parent
+DATA = Path(os.environ.get("GAGARIN_DATA", Path.home() / ".local/share/gagarin"))
+CONFIG = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "gagarin"
+
+
+def command(args, extra):
+    python = ROOT / ".venv/bin/python"
+    if args.model == "muse":
+        engine = ROOT / "engine/src/glimmer15"
+        assets = args.model_dir or DATA / "muse"
+        target = assets / "Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf"
+        draft = assets / "dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf"
+        cmd = [python, "-Bu", engine / "glimmer_serve.py", "serve",
+               "--runner", ROOT / "build/muse/glimmer_runner", "--model-dir", assets,
+               "--gpus", "1", "--max-ctx", "524288", "--max-tokens", "0",
+               "--reasoning-effort", "high", "--temperature", "1.0", "--top-k", "64", "--top-p", "0.95",
+               "--gguf", target, "--draft-gguf", draft, "--kv-type", "int8", "--draft-pair-scale", "0.5",
+               "--fast-tree-attention", "--adaptive-prefill", "--vision-device", "cpu"]
+    else:
+        config = args.config or CONFIG / "qwen4.json"
+        cmd = [python, "-Bu", ROOT / "terminal/serve/server.py", "--engine", "strata", "--config", config]
+    return [*map(str, cmd), "--host", "127.0.0.1", "--port", str(args.port), *extra]
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="gagarin", description=__doc__)
+    parser.add_argument("model", choices=("muse", "qwen4"))
+    parser.add_argument("--dry-run", action="store_true", help="show the command without loading weights")
+    parser.add_argument("--model-dir", type=Path, help="directory with the Muse GGUFs and packed-int4/")
+    parser.add_argument("--config", type=Path, help="local Qwen4 engine JSON profile")
+    parser.add_argument("--port", type=int, default=8080)
+    args, extra = parser.parse_known_args()
+    if not 1 <= args.port <= 65535:
+        parser.error("port outside 1..65535")
+    if args.config and args.model != "qwen4":
+        parser.error("--config applies to qwen4")
+    if args.model_dir and args.model != "muse":
+        parser.error("--model-dir applies to muse")
+    cmd = command(args, extra)
+    if args.dry_run:
+        print(shlex.join(cmd))
+        return
+    if not Path(cmd[0]).is_file():
+        parser.error("create .venv in the Gagarin checkout first")
+    if args.model == "muse":
+        os.environ.setdefault("OMP_NUM_THREADS", "8")
+        os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+        os.environ.setdefault("GLIMMER_CHUNK", "1024")
+    print(f"Gagarin · {args.model} · http://127.0.0.1:{args.port}/v1", flush=True)
+    os.execv(cmd[0], cmd)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,47 +1,37 @@
-[English](README.md) · **Русский** · [Тесты на Linux](docs/muse-3090/benchmarks.ru.md)
+# Gagarin
 
-[![Strata для Muse Glimmer 1.5 30B на RTX 3090. На Linux с IQ3_S решены 40 из 40 задач, скорость генерации 207,93 ток/с.](docs/media/muse-3090-ru.svg?v=20261225-20793)](docs/muse-3090/benchmarks.ru.md)
+[English](README.md) · [Подготовка Muse](docs/muse-3090/guide.md) · [Подготовка Qwen4](QWEN.md) · [Лицензия](LICENSE)
 
-**[Скачать для Windows x64](https://github.com/niksan/Strata/releases/download/windows-v0.2.46.4/Strata-niksan-0.2.46.4-Muse-windows-x64-setup.exe)** · [Linux](#linux) · [macOS](#macos)
+Gagarin — самостоятельный проект для локального запуска **Muse Glimmer 1.5 30B** и **Qwen4-35B-A3B**. Основная конфигурация — Linux и одна RTX 3090. Имена моделей и протокол движка сохранены для совместимости с клиентами Strata.
 
-**Muse Glimmer 1.5 30B** работает локально на одной RTX 3090 с 24 ГБ памяти. В Windows доступен чат с контекстом до **512K**, в Linux — чат и API до **1M**.
+## Запуск Muse
 
-## Быстрый запуск
-
-### Windows x64
-
-Нужны WebView2 и драйвер NVIDIA 580 или новее. WSL и CUDA Toolkit не нужны. Установщик Strata Desktop 0.2.46.4 не подписан. [SHA-256](https://github.com/niksan/Strata/releases/download/windows-v0.2.46.4/Strata-niksan-0.2.46.4-Muse-windows-x64-setup.exe.sha256) · [Описание релиза](https://github.com/niksan/Strata/releases/tag/windows-v0.2.46.4)
-
-1. Закройте Strata, включая значок в трее, и запустите установщик.
-2. Выберите **Meta Muse-Glimmer 1.5 30B → GSQ-RCO IQ3_S → DFlash-2**. Установите компонент Glimmer и оба файла весов (около 15 ГБ). Используйте путь из символов ASCII, например `C:\Models`.
-3. Выберите контекст **128K**, **KV Auto** и одно параллельное задание. Отключите «Читать изображения».
-
-При других настройках приложение может выбрать стандартный движок. [Как проверить ускорение](tools/windows-muse-native/README.md#выбор-движка)
-
-### Linux
-
-Для сборки нужны CUDA Toolkit 13, Git, CMake 3.20+, C++20 с OpenMP, заголовки OpenSSL и Python 3.10+ с `venv`. Команды ниже скачивают **packed INT4** с DFlash-2 (около 17,8 ГБ).
+Понадобятся Python 3.12, компилятор C++20 с OpenMP, CMake, CUDA Toolkit 13 и заголовки OpenSSL. Выполните в каталоге проекта
 
 ```bash
-git clone https://github.com/niksan/Strata.git Strata-Muse
-cd Strata-Muse
-./muse.sh setup
-./muse.sh download
-./muse.sh serve 64k
+python3.12 -m venv .venv
+.venv/bin/python -m pip install -r terminal/requirements.txt tokenizers==0.22.2
+cmake -S engine/src/glimmer15 -B build/muse -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=86 -DGLIMMER_GGUF=ON
+cmake --build build/muse --target runner -j3
+./gagarin muse --model-dir /путь/к/muse
 ```
 
-Когда появится `Serving on`, подключите OpenAI-совместимый клиент к `http://127.0.0.1:18000/v1`. Имя модели — `muse-glimmer`. Для чата в терминале замените последнюю команду на `./muse.sh chat 64k`.
+В [каталоге весов](docs/muse-3090/guide.md#iq3_s) нужны папка `packed-int4/`, файл `Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf` и драфтер `dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf`. По умолчанию используется `~/.local/share/gagarin/muse`. Включены DFlash-2, INT8 KV, адаптивный префилл и Fast Tree Attention. Ёмкость окна — 524 288 токенов. Уменьшить её можно через `--max-ctx`. Для обработки изображений на CPU нужны дополнительные зависимости и веса.
 
-### macOS
+Адрес API — `http://127.0.0.1:8080/v1`, идентификатор модели — `muse-glimmer`. Флаг `--dry-run` показывает команду без загрузки модели. Для остановки нажмите Ctrl+C.
 
-[Запуск на Apple Silicon с Metal](docs/muse-3090/guide.ru.md#macos) экспериментальный. Нужна macOS 15 или новее. На реальном Mac пока не проверяли.
+## Запуск Qwen4
 
-## 40 задач по программированию
+```bash
+cmake -S engine -B build/qwen4 -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86 -DSTRATA_GEOMETRY=q4_lite -DSTRATA_WINDOW_MAX_T=64
+cmake --build build/qwen4 --target strata -j3
+./gagarin qwen4 --config /путь/к/qwen4.json --port 8081
+```
 
-На Linux с [IQ3_S и ускорением CUDA](docs/muse-3090/guide.ru.md#iq3_s) модель решила все 40 задач за 21 мин 55 с при окне 512K. Длина запросов составляла от 631 до 1 143 токенов. [Методика и сравнение со Strata 0.2.42](docs/muse-3090/benchmarks.ru.md)
+В профиле JSON укажите файл `build/qwen4/strata`, аргументы, рабочий каталог и токенизатор. Профиль по умолчанию — `~/.config/gagarin/qwen4.json`. Для модели нужна соответствующая таблица n-gram. Инструкции по подготовке весов унаследованы от [Strata](QWEN.md).
 
-## Подробнее
+## История проекта
 
-[Настройка и API](docs/muse-3090/guide.ru.md) · [Память и кеш](docs/muse-3090/guide.ru.md#память) · [Контекст 1M на Linux](docs/muse-3090/README.ru.md) · [WSL 2](docs/muse-3090/guide.ru.md#wsl-2) · [Qwen](QWEN.md)
+За основу взят [niksan/Strata](https://github.com/niksan/Strata/tree/9a60cdd5e) с семью дополнительными локальными коммитами до `5e037986b`. В истории сохранён код [Niko1221/Strata](https://github.com/Niko1221/Strata) и [alesha-pro/Strata](https://github.com/alesha-pro/Strata). Ускорения проверяем на одинаковых входах с контролем выходных токенов. Унаследованные инструкции, установщики и результаты замеров Strata относятся к прежним версиям этих проектов.
 
-Форк [alesha-pro/Strata](https://github.com/alesha-pro/Strata) и [Niko1221/Strata](https://github.com/Niko1221/Strata). [Лицензия движка](engine/src/glimmer15/LICENSE) · [Условия использования модели](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B)
+Сохранены [уведомления о лицензиях](notices/) и [лицензия движка Glimmer](engine/src/glimmer15/LICENSE). У весов моделей свои условия использования.
