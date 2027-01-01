@@ -40,7 +40,7 @@ Expand a model for the launch command. Each report includes setup instructions, 
 
 <details><summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen4-35B-A3B</b> &nbsp; · &nbsp; <a href="docs/models/qwen4-35b-a3b.md#benchmarks">Benchmarks ↗</a></summary>
 
-**[Build and download weights](docs/models/qwen4-35b-a3b.md#setup)** · [Raw measurements](docs/gagarin/qwen4-rtx3090.csv)
+**[Build and download weights](docs/models/qwen4-35b-a3b.md#setup)** · [Raw measurements](docs/gagarin/qwen4-rtx3090.csv) · [Ampere · RTX 3090](docs/models/qwen4-35b-a3b.md#ampere)
 
 UD-IQ4_XS at 512K and a smaller IQ3_S profile at 32K. Both use DFlash-2.
 

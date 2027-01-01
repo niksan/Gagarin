@@ -1,7 +1,7 @@
 <p align="center"><img src="../media/models/qwen.svg" width="56" height="56" alt="Qwen4-35B-A3B"></p>
 <h1 align="center">Qwen4-35B-A3B</h1>
 <p align="center"><b>UD-IQ4_XS</b> &nbsp; · &nbsp; DFlash-2 &nbsp; · &nbsp; INT8 KV &nbsp; · &nbsp; 512K</p>
-<p align="center"><a href="../../README.md#models">← All models</a> · <a href="#benchmarks">Benchmarks</a> · <a href="#setup">Setup</a> · <a href="../gagarin/model-runs.md">Method</a> · <a href="qwen4-35b-a3b.ru.md">Русский</a></p>
+<p align="center"><a href="../../README.md#models">← All models</a> · <a href="#benchmarks">Benchmarks</a> · <a href="#setup">Setup</a> · <a href="#ampere">Ampere</a> · <a href="../gagarin/model-runs.md">Method</a> · <a href="qwen4-35b-a3b.ru.md">Русский</a></p>
 
 ## Benchmarks
 
@@ -57,6 +57,26 @@ The LongBench v2 dialogue `d01` tests comprehension. A failing grade includes a 
 |---|---|---:|---:|---:|---:|---|
 | 512K | d01 | 121,982 | 8,051 | 2,297 | 252.7 | Fail |
 | 512K | Archive key | 522,267 | 25 | 2,190 | 143.0 | Correct |
+
+## Ampere
+
+The optional [512K profile](../gagarin/qwen4-ud-iq4-xs-512k-ampere.json) uses the same UD-IQ4_XS files, DFlash-2 and Gagarin HTTP server. The [build script](../../tools/qwen4/build-ampere.sh) compiles the MIT-licensed [Qwen4 backend](https://github.com/Niko1221/Strata/tree/0ad1f3d24c201765f14a0946cff9b4547b2c0daf/engine) for SM86 in a separate directory and applies [Gagarin’s prefill change](../../tools/qwen4/short-prefill.patch). Cold, single-client prompts up to 1,024 tokens use blocks of at most 512. Longer prompts use up to 4,096. Keeping 131,072 KV positions on the GPU and 5.16 GiB of pinned system RAM for the full cache let all 10,240 experts fit in VRAM on our 3090.
+
+| Workload | Passed | Total input | Total output | Prefill, tok/s | Decode, tok/s | Time, s |
+|---|---:|---:|---:|---:|---:|---:|
+| Two runs of `common-3` | 6/6 | 58,356 | 11,894 | 6,044 | 349.7 | 43.74 |
+| Eight Python problems | 8/8 | 6,694 | 56,856 | 1,900 | 311.6 | 186.08 |
+| LongBench v2 `d01` | 0/1 | 121,982 | 13,319 | 5,335 | 268.4 | 72.62 |
+| Archive key | 1/1 | 522,267 | 25 | 3,671 | 157.9 | 142.76 |
+
+The Python answers included 45,583 reasoning tokens. Keeping the original short blocks restored the test for `biz08`, which failed with fixed 4,096-row prefill. The archive answer is too short to estimate sustained generation speed. The setup and tables above share the same [protocol](../gagarin/model-runs.md). The Python row includes both coding tasks from the second run. [Per-request CSV](../gagarin/qwen4-ampere-rtx3090.csv).
+
+Prepare the UD-IQ4_XS weights below first. Stop the server, activate the project virtual environment and use Ninja with CUDA 13.4. The bundled engine stays available through the original profile.
+
+```bash
+bash tools/qwen4/build-ampere.sh
+./gagarin qwen4 --config docs/gagarin/qwen4-ud-iq4-xs-512k-ampere.json --port 8081
+```
 
 ## Setup
 

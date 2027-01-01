@@ -40,7 +40,7 @@ python -m pip install -r terminal/requirements.txt tokenizers==0.22.2 huggingfac
 
 <details><summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen4-35B-A3B</b> &nbsp; · &nbsp; <a href="docs/models/qwen4-35b-a3b.ru.md#замеры">Замеры ↗</a></summary>
 
-**[Сборка и загрузка весов](docs/models/qwen4-35b-a3b.ru.md#установка)** · [Исходные замеры](docs/gagarin/qwen4-rtx3090.csv)
+**[Сборка и загрузка весов](docs/models/qwen4-35b-a3b.ru.md#установка)** · [Исходные замеры](docs/gagarin/qwen4-rtx3090.csv) · [Ampere · RTX 3090](docs/models/qwen4-35b-a3b.ru.md#ampere)
 
 UD-IQ4_XS с окном 512K и более компактный IQ3_S с окном 32K. Оба профиля используют DFlash-2.
 
