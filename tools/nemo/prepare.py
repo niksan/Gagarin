@@ -26,7 +26,7 @@ def verify(folder, manifest):
                 raise ValueError(f"SHA-256 mismatch: {path}")
 
 
-def profile(folder):
+def profile(folder, ram_gib=10):
     return {
         "model_name": "nemochonk-gsq-rco-iq2_xxs",
         "arch": "nemochonk", "family": "nemochonk",
@@ -38,13 +38,15 @@ def profile(folder):
         "nemochonk_dmtp5": str(folder / DRAFT),
         "reasoning_effort": "high",
         "sampling": {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005},
-        "user_args": ["--ram-gib", "14", "--vram-reserve-mib", "768"],
+        "user_args": ["--ram-gib", str(ram_gib), "--vram-reserve-mib", "768"],
     }
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model-dir", type=Path, default=ROOT / "models/nemo")
+    parser.add_argument("--ram-gib", type=int, choices=(10, 14), default=10,
+                        help="system RAM budget for the expert cache on a 24 GiB GPU")
     args = parser.parse_args()
     folder = args.model_dir.expanduser().resolve()
     if not (BUILD / "ncx").is_file() or not (TERMINAL / "serve/server.py").is_file():
@@ -66,7 +68,7 @@ def main():
             file.replace(dest / file.name)
     dst = BUILD / "runner.json"
     with tempfile.NamedTemporaryFile(mode="w", dir=BUILD, delete=False) as out:
-        json.dump(profile(folder), out, indent=2)
+        json.dump(profile(folder, args.ram_gib), out, indent=2)
         out.write("\n")
     os.replace(out.name, dst)
     print("Ready. Start with ./gagarin nemo")

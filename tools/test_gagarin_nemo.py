@@ -45,6 +45,8 @@ class NemoTests(unittest.TestCase):
         self.assertEqual(cfg["nemochonk_dmtp5"], str(folder / prepare.DRAFT))
         self.assertNotEqual(Path(cfg["tokenizer"]), folder / "tokenizer")
         self.assertEqual(cfg["arch"], "nemochonk")
+        self.assertEqual(cfg["user_args"][:2], ["--ram-gib", "10"])
+        self.assertEqual(prepare.profile(folder, 14)["user_args"][:2], ["--ram-gib", "14"])
         manifest = json.loads(Path(prepare.__file__).with_name("files.json").read_text())
         self.assertEqual(len(set(n for n, _, _ in manifest)), len(manifest))
         self.assertIn(prepare.DRAFT, [entry[0] for entry in manifest])

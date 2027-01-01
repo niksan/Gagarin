@@ -126,6 +126,8 @@ python tools/nemo/prepare.py --model-dir models/nemo
 ./gagarin nemo --port 8082
 ```
 
+This profile reserves 10 GiB of system RAM for the expert cache. To use 14 GiB, add `--ram-gib 14` to the preparation command.
+
 To reuse an existing download, skip both `hf download` commands and pass its root to `--model-dir` during preparation. The script checks SHA-256 and saves the profile to `build/nemo/runner.json`. To supply your own profile, use `./gagarin nemo --config /path/to/profile.json`.
 
 </details>
