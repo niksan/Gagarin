@@ -62,6 +62,18 @@ class NemoTests(unittest.TestCase):
                 args[args.index("--ctx") + 1] = str(ctx)
                 self.assertEqual(prepare.profile(folder, ctx=ctx), expected)
 
+    def test_explicit_kv_growth_preserves_auto_profile(self):
+        folder = Path("/tmp/weights")
+        for ctx in (32768, 262144, 524288):
+            with self.subTest(ctx=ctx):
+                auto = prepare.profile(folder, ctx=ctx)
+                self.assertNotIn("kv_resident", auto)
+                self.assertNotIn("kv_grow", auto)
+                elastic = prepare.profile(folder, ctx=ctx, kv_grow=True)
+                self.assertEqual(elastic, dict(auto, kv_resident=0, kv_grow=True))
+                self.assertEqual(prepare.profile_path(ctx, False), prepare.BUILD / "runner.json")
+                self.assertEqual(prepare.profile_path(ctx, True).name, f"runner-{ctx // 1024}k-grow.json")
+
     def test_invalid_context(self):
         result = subprocess.run([sys.executable, prepare.__file__, "--ctx", "65536"],
                                 text=True, capture_output=True)

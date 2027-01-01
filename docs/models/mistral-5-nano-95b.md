@@ -111,6 +111,24 @@ python tools/nemo/prepare.py --model-dir models/nemo --ctx 524288
 ./gagarin nemo --port 8082
 ```
 
+### 512K with on-demand KV allocation
+
+With `--kv-grow`, NCX allocates GPU pages for KV as the context grows. The profile is saved separately from `runner.json`. Use the same downloaded weights.
+
+```bash
+python tools/nemo/prepare.py --model-dir models/nemo --ctx 524288 --kv-grow
+./gagarin nemo --config build/nemo/runner-512k-grow.json --port 8082
+```
+
+| Workload | Passed | Total input | Total output | Prefill, tok/s | Decode, tok/s | Time, s |
+|---|---:|---:|---:|---:|---:|---:|
+| Two runs of `common-3` | 6/6 | 49,300 | 12,272 | 3,941 | 179.5 | 81.58 |
+| Eight Python problems | 8/8 | 6,390 | 72,834 | 2,387 | 171.3 | 428.75 |
+| LongBench v2 `d01` | 0/1 | 119,619 | 3,503 | 3,869 | 153.0 | 54.58 |
+| Archive key | 1/1 | 522,261 | 91 | 2,888 | 54.4 | 183.30 |
+
+The eight Python tasks finished 19 seconds sooner than with the standard 512K profile. At 522,261 input tokens, the number of expert slots in VRAM fell from 10,504 to 7,679. Prefill improved while generation on the short archive answer fell from 55.8 to 54.4 tokens/s. The 256K profile already allocates KV on demand. [Method](../gagarin/model-runs.md) · [CSV](../gagarin/nemochonk-elastic-rtx3090.csv)
+
 ## Repeat the benchmark
 
 In another terminal, with the [local test data](../gagarin/test-suites.md) prepared, run
