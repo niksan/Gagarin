@@ -65,13 +65,17 @@ on the same GGUF backend.
 | `--fast-prefill` | Experimental CUDA stdio prompt tail packing. |
 | `--serial-sampling` | Use single-token sampling when temperature is positive. Greedy requests still use the draft. |
 
-In the Python chat server, `--cache-prompt-ids` keeps one tokenized text
-prefix in memory, up to the context limit. It is off by default. Put the
-document and the question in separate messages so changing the question
-can reuse the document. The cache matches the rendered text at complete
-turn boundaries and can retain the final question separately for retries.
-The server also reuses the serialized IDs when sending the request to the
-runner. Images and requests with `"prefix_cache": false` clear the entry.
+The local Python chat server keeps one tokenized text history in RAM,
+up to the context limit. Send the document and question as separate
+messages. The automatic path requires at least 4096 characters of rendered
+history and a final user turn shorter than 1024 characters including markup.
+It reuses the serialized IDs only at matching template token boundaries.
+The entry belongs to the server process. Images and requests with
+`"prefix_cache": false` clear it.
+
+Use `--cache-prompt-ids` to also keep long questions for retries. A server
+listening beyond loopback keeps the original opt-in behavior for this
+CPU cache. The runner's KV prefix reuse is a separate setting.
 
 One RTX 3090 processed 260656 input tokens with IQ3_XXS and no draft in
 11760 MiB of process memory (`--vram-budget 12G`), and with the draft in

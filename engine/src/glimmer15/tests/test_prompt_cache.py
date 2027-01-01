@@ -1,4 +1,4 @@
-"""CPU checks for Glimmer's opt-in prompt cache, using the official model directory."""
+"""CPU checks for Glimmer's automatic and explicit prompt caches."""
 import json
 import sys
 import unittest
@@ -15,11 +15,84 @@ class PromptCacheTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.reference = server.ChatFormat(root)
-        cls.cached = server.ChatFormat(root, prefix_id_limit=65536)
+        with patch.object(server, "metal", None), patch.object(server.subprocess, "Popen") as process:
+            process.return_value.stdout.readline.return_value = '{"ready":true}'
+            args = SimpleNamespace(model_dir=root, runner=Path("runner"), gpus=1, capacity=65536,
+                                   cache_prompt_ids=False)
+            cls.auto = server.Runner(args).format
+            args.cache_prompt_ids = True
+            cls.cached = server.Runner(args).format
         cls.doc = dict(role="system", content="Пример 你好 🙂 <|eot|><|start|> 123\n" * 800)
 
     def setUp(self):
+        self.auto._prefix = None
         self.cached._prefix = None
+
+    def test_network_listener_requires_explicit_opt_in(self):
+        with patch.object(server, "metal", None), patch.object(server.subprocess, "Popen") as process:
+            process.return_value.stdout.readline.return_value = '{"ready":true}'
+            args = SimpleNamespace(model_dir=root, runner=Path("runner"), gpus=1, capacity=65536,
+                                   host="0.0.0.0", cache_prompt_ids=False)
+            self.assertEqual(server.Runner(args).format.prefix_id_limit, 0)
+            args.cache_prompt_ids = True
+            self.assertEqual(server.Runner(args).format.prefix_id_limit, args.capacity)
+
+    def test_auto_reuses_previous_turns_and_checks_rendered_text(self):
+        messages = [self.doc, dict(role="user", content="First question")]
+        self.assertEqual(self.send(self.auto, messages), self.send(self.reference, messages))
+        self.assertIsNotNone(self.auto._prefix)
+        self.assertEqual(len(self.auto._prefix), 1)
+        entry = self.auto._prefix[0]
+        messages[-1]["content"] = "Другой вопрос 🌎"
+        self.assertEqual(self.send(self.auto, messages, seed=3), self.send(self.reference, messages, seed=3))
+        self.assertIs(self.auto._prefix[0], entry)
+        messages.extend([dict(role="assistant", content="Ответ"), dict(role="user", content="And now?")])
+        with patch.object(self.auto, "tok", Mock(wraps=self.auto.tok)) as tok:
+            self.assertEqual(self.send(self.auto, messages), self.send(self.reference, messages))
+            tok.encode_batch_fast.assert_not_called()
+        for doc, effort in ((self.doc, "low"), (dict(self.doc, content="x" + self.doc["content"]), "low")):
+            messages[0] = doc
+            self.assertEqual(self.send(self.auto, messages, reasoning_effort=effort),
+                             self.send(self.reference, messages, reasoning_effort=effort))
+
+    def test_auto_rendered_boundaries_and_capacity(self):
+        boundary = "<|eot|><|start|>"
+        user = boundary + "user<|message|>"
+        for size, tail, cache in ((4095, 1023, False), (4096, 1023, True), (4096, 1024, False)):
+            text = "x" * size + user.ljust(tail, "y") + boundary + "assistant"
+            self.assertEqual(self.auto._encode_text(text, True), self.reference._ids(text))
+            self.assertEqual(self.auto._prefix is not None, cache)
+        with patch.object(self.auto, "prefix_id_limit", 64):
+            messages = [self.doc, dict(role="user", content="hello")]
+            self.assertEqual(self.send(self.auto, messages), self.send(self.reference, messages))
+            self.assertIsNone(self.auto._prefix)
+
+    def test_auto_bypasses_long_edits_and_clears_previous_entry(self):
+        short = dict(role="user", content="hello")
+        for messages, opts in (
+                ([short], {}),
+                ([self.doc, short], dict(prefix_cache=False)),
+                ([self.doc, dict(role="user", content="xyz " * 300)], {}),
+                ([self.doc, dict(role="assistant", content="yes")], {})):
+            self.send(self.auto, [self.doc, short])
+            self.assertIsNotNone(self.auto._prefix)
+            self.assertEqual(self.send(self.auto, messages, **opts), self.send(self.reference, messages, **opts))
+            self.assertIsNone(self.auto._prefix)
+        for edit in ("one", "two"):
+            single = [dict(role="user", content=self.doc["content"] + edit)]
+            with patch.object(self.auto, "tok", Mock(wraps=self.auto.tok)) as tok:
+                self.assertEqual(self.send(self.auto, single), self.send(self.reference, single))
+                tok.encode_batch_fast.assert_called_once()
+                tok.encode.assert_not_called()
+            self.assertIsNone(self.auto._prefix)
+            self.assertEqual(self.send(self.cached, single), self.send(self.reference, single))
+            self.assertIsNotNone(self.cached._prefix)
+        self.send(self.auto, [self.doc, short])
+        image = dict(role="user", content=[dict(type="image_url", image_url={"url": "test"})])
+        prompt = [self.doc, image, short]
+        self.assertEqual(self.auto.encode(prompt, "high", images=[]),
+                         self.reference.encode(prompt, "high", images=[]))
+        self.assertIsNone(self.auto._prefix)
 
     def test_long_edits_and_retries(self):
         messages = [self.doc, dict(role="user", content="много текста\n" * 220)]

@@ -18,7 +18,7 @@
 
 ## Why Gagarin
 
-- **Long documents.** Muse starts with a 512K window and INT8 KV. Use `--cache-prompt-ids` when you keep the same document and change the question.
+- **Long documents.** Muse starts with a 512K window and INT8 KV. Put the document and question in separate messages. Local Muse automatically reuses the tokenized history for short follow-ups.
 - **Two Qwen4 profiles.** The first shard takes 15.47 GiB for GSQ-RCO IQ3_S or 19.11 GiB for UD-IQ4_XS. Both share the same 10.73 GiB n-gram table.
 - **Mistral 5 Nano.** NCX splits the experts of a 95B model between GPU and system memory. Choose a 256K or 512K window for long documents.
 

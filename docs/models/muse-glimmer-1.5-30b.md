@@ -58,6 +58,14 @@ The LongBench v2 dialogue `d01` tests comprehension. A failing grade includes a 
 | 512K | d01 | 117,374 | 3,747 | 2,011 | 188.5 | Fail |
 | 512K | Archive key | 522,398 | 202 | 1,339 | 113.0 | Correct |
 
+### Follow-up questions on the same document
+
+On one RTX 3090 the median time to the first nonempty streamed delta, including reasoning, fell from **203.5 to 164.1 ms** (19.3% less) for a short follow-up. Both versions reused 30,720 KV positions out of 30,882 input tokens. B also reused the tokenized history and its serialized IDs on the CPU. The measurement includes the local HTTP request.
+
+We started four servers in A–B–B–A order with the same runner, IQ3_S target, Q4_K draft (SHA-256 prefix `0293c28e24ed`), 512K window, high effort, temperature 1 and seed 42. Each server received a warmup and seven queries. The median excludes the first document load, leaving 12 follow-ups per version. All 28 answers had the correct key and corresponding streams matched.
+
+To repeat, use the [synthetic archive](../../tools/bench/gagarin_window.py) for Muse with size 32768. Send the records in a system message and the final instruction in a separate user message, prefixed with `Check 0. ` through `Check 6. `. Enable streaming and prefix reuse. [Per-request timings](../gagarin/muse-ttft.csv).
+
 ### Earlier five-request run
 
 The [five-request series](../gagarin/benchmarks.md) used temperature 1 and included a 117,374-token dialogue. It reached 2,096 input tokens/s and 246.4 output tokens/s. Python passed 2/2 and LongBench v2 passed 1/3. Median time to runner readiness was 6.95 s with a warm file cache.

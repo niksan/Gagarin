@@ -94,7 +94,7 @@ def _request_line(params):
 
 
 class ChatFormat:
-    def __init__(self, root, prefix_id_limit=0):
+    def __init__(self, root, prefix_id_limit=0, *, auto_prefix=False):
         target = root / "packed-int4"
         self.tok = Tokenizer.from_file(str(target / "tokenizer.json"))
         self.bos = json.loads((target / "tokenizer_config.json").read_text())["bos_token"]
@@ -105,8 +105,10 @@ class ChatFormat:
         env.globals["raise_exception"] = fail
         self.template = env.from_string(source)
         self._prefix = None
+        self.auto_prefix = auto_prefix
         self.prefix_id_limit = 0
-        if prefix_id_limit and self.tok.truncation is None and self.tok.padding is None:
+        if (prefix_id_limit and self.tok.truncation is None and self.tok.padding is None
+                and not (auto_prefix and getattr(self.tok.model, "dropout", None))):
             tokens = self.tok.get_added_tokens_decoder()
             markers = [tokens.get(self.tok.token_to_id(t)) for t in ("<|eot|>", "<|start|>")]
             if all(t and t.special and not (t.lstrip or t.rstrip or t.single_word) for t in markers):
@@ -125,6 +127,8 @@ class ChatFormat:
                 "Use a separate message for each call. Do not answer directly.")))
         if policy.tools and not policy.parallel:
             messages.append(dict(role="developer", content="Use at most one function call in this turn."))
+        if self.auto_prefix and (len(messages) < 2 or messages[-1]["role"] != "user"):
+            reuse = False
         text = self.template.render(
             messages=messages, tools=policy.tools,
             reasoning_effort=effort, add_generation_prompt=True, bos_token=self.bos,
@@ -142,17 +146,20 @@ class ChatFormat:
         # Split only between two adjacent, atomic template control tokens.
         boundary = "<|eot|><|start|>"
         pos = text.rfind(boundary) if reuse and self.prefix_id_limit else -1
-        if pos < 4096:
+        earlier = text.rfind(boundary, 0, pos) if pos >= 4096 and len(text) - pos < 1024 else -1
+        # By default cache only the history before a short final question.
+        # Editing one long message still takes a single tokenizer pass.
+        history_only = earlier >= 4096 and pos - earlier < 1024
+        if pos < 4096 or (self.auto_prefix and not history_only):
             self._prefix = None
             return self._ids(text)
 
         # A long last question gets its own segment within the single entry.
         # An edit can drop just that segment, a retry can reuse both.
-        earlier = text.rfind(boundary, 0, pos) if len(text) - pos < 1024 else -1
         ends = []
         if earlier >= 4096:
             ends.append(earlier + len("<|eot|>"))
-        if earlier < 4096 or pos - earlier >= 1024:
+        if not history_only:
             ends.append(pos + len("<|eot|>"))
 
         old = self._prefix or ()
@@ -235,7 +242,11 @@ class Runner:
     def __init__(self, args):
         self.args = args
         cmd = metal.command(args) if metal else self.cuda_command(args)
-        self.format = ChatFormat(args.model_dir, args.capacity if getattr(args, "cache_prompt_ids", False) else 0)
+        # Do not silently retain tokenized conversations on a network listener.
+        explicit = getattr(args, "cache_prompt_ids", False)
+        local = getattr(args, "host", "127.0.0.1") in ("127.0.0.1", "::1", "localhost")
+        self.format = ChatFormat(args.model_dir, args.capacity if local or explicit else 0,
+                                 auto_prefix=local and not explicit)
         self.vision = None
         self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      text=True, bufsize=1)
@@ -521,7 +532,7 @@ def main():
         parser.add_argument("--draft-pair-scale", type=float,
                             help="Experimental DFlash-2 token-pair score weight, 0 to 1 (default 1)")
     parser.add_argument("--cache-prompt-ids", action="store_true",
-                        help="Cache one text-only tokenized prefix in RAM for repeated or extended conversations")
+                        help="Also cache long questions. Local servers cache long text histories before short questions")
     parser.add_argument("--serial-sampling", action="store_true",
                         help="Disable DFlash-2 for requests with positive temperature")
     parser.add_argument("--no-draft", action="store_true", help="GGUF target alone, saves about 2.2 GiB")
