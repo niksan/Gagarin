@@ -9070,6 +9070,10 @@ def move_over_old_layout() -> list:
     scripts are changed to the new places.  Nothing is moved when terminal/ has a run config of its own, and nothing is replaced.
     START-HERE.bat / setup.sh move .venv before Python starts.  Returns the (old, new) pairs moved."""
     old = ROOT.parent
+    # A Gagarin checkout deliberately keeps weights and build assets at
+    # its root. They are live inputs to the launcher, even on first setup.
+    if (old / "gagarin").is_file():
+        return []
     if ROOT.name != "terminal" or not (old / "engine" / "CMakeLists.txt").is_file() or any(ROOT.glob("strata-*.json")):
         return []
     pairs = []

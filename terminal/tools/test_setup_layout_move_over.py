@@ -53,6 +53,14 @@ class MoveOver(unittest.TestCase):
             moved = setup.move_over_old_layout()
         return moved, out.getvalue()
 
+    def test_gagarin_layout_is_not_a_legacy_installation(self):
+        (self.clone / "gagarin").write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+        self.assertEqual(self.run_it(), ([], ""))
+        self.assertEqual((self.clone / "models/note.txt").read_text(encoding="utf-8"), "x")
+        self.assertFalse((self.root / "models").exists())
+        self.assertTrue(self.exe.is_file())
+        self.assertTrue((self.clone / "strata-q2_0.json").is_file())
+
     def test_the_old_state_moves_into_terminal_with_its_paths(self):
         moved, out = self.run_it()
         t, c = self.root, self.clone
