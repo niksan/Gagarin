@@ -1,0 +1,47 @@
+{
+  "repository": "https://github.com/Niko1221/Strata.git",
+  "revision": "0ad1f3d24c201765f14a0946cff9b4547b2c0daf",
+  "backends": {
+    "nemo": {
+      "sparse": [
+        "engine/src/nemochonk",
+        "engine/src/image/vae",
+        "engine/src/platform",
+        "engine/src/quant",
+        "engine/src/spec",
+        "engine/include",
+        "engine/third_party/stb",
+        "engine/third_party/zstd-dec",
+        "engine/third_party/ggml",
+        "terminal/serve",
+        "terminal/tools",
+        "terminal/strata_control",
+        "terminal/strata_cli",
+        "terminal/data"
+      ],
+      "source": "engine/src/nemochonk",
+      "target": "ncx",
+      "options": [
+        "-DCMAKE_CUDA_ARCHITECTURES=86-real"
+      ]
+    },
+    "qwen4-ampere": {
+      "sparse": ["engine"],
+      "source": "engine",
+      "target": "strata",
+      "options": [
+        "-DSTRATA_ENABLE_CUDA=ON",
+        "-DCMAKE_CUDA_ARCHITECTURES=86-real",
+        "-DSTRATA_GEOMETRY=q4_lite",
+        "-DSTRATA_WINDOW_MAX_T=64"
+      ],
+      "patch": {
+        "file": "tools/qwen4/short-prefill.patch",
+        "sha256": "c1b555d71983ad75e05b7087f0d816f4a63c87fd26aa7c0a424664542c34fddf",
+        "target": "engine/src/program/generate.cpp",
+        "before": "1d5bc5f9a60abb81359825e7f2c89ceb50772a18",
+        "after": "a455b25893815ee40a47d040157ae4f7b0f6f562"
+      }
+    }
+  }
+}

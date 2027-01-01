@@ -7,6 +7,9 @@ terminal/bench/prompts/** -text
 *.cmd text eol=crlf
 *.ps1 text eol=crlf
 terminal/bin/strata text eol=lf
+gagarin text eol=lf
+# Reviewed backend patches are hashed as bytes by tools/backends/build.py.
+tools/qwen4/*.patch text eol=lf
 
 # copies of real packs' native_experts.txt, parsed byte for byte by engine/tests/core/expert_layout_test.cpp
 engine/tests/data/native_experts/** -text
