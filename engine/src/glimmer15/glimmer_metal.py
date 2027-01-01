@@ -72,8 +72,7 @@ def download(root, tokenizer_revision, dry_run):
     # The GGUF's exported tokenizer.json is not the Hugging Face format used by ChatFormat.
     hf = str(Path(sys.executable).parent / "hf")
     for repo, rev, folder, files in (
-        ("alesha-pro/Muse-Glimmer-1.5-30B-Uncensored-Strata", tokenizer_revision,
-         root, [f"packed-int4/{name}" for name in TOKENIZER]),
+        ("meta-models/Muse-Glimmer-1.5-30B-INT4", tokenizer_revision, root / "packed-int4", TOKENIZER),
         (REPO, REVISION, root / "gsq-rco-gguf", [TARGET, DRAFT]),
     ):
         subprocess.run([hf, "download", repo, *files, "--revision", rev, "--local-dir", str(folder)]

@@ -40,9 +40,9 @@ python -m pip install -r terminal/requirements.txt tokenizers==0.22.2 huggingfac
 
 <details><summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen4-35B-A3B</b></summary>
 
-[ISTA-DASLab · GSQ-RCO](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) · [Unsloth · Dynamic](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) · [Профиль сервера](docs/gagarin/qwen4.json)
+[ISTA-DASLab · GSQ-RCO](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) · [Unsloth · Dynamic](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) · [Источники весов](QWEN.md#weight-sources) · [Профиль сервера](docs/gagarin/qwen4.json)
 
-Соберите движок Qwen4. Для совместимости исполняемый файл сохранил имя `strata`. В примере используется комплект [alesha-pro](https://huggingface.co/alesha-pro/Qwen4-35B-A3B-GSQ-RCO-Uncensored-GGUF) с квантом IQ3_S от ISTA-DASLab, таблицей IQ4_NL, готовым драфтером [RadixArk DFlash-2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) и профилем экспертов. Загрузка занимает около 28,4 ГБ, подготовленные файлы — ещё около 18 ГБ.
+Скачайте модель IQ3_S у ISTA-DASLab, таблицу IQ4_NL у Unsloth и [драфтер DFlash-2 у RadixArk](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2). Второй файл Unsloth содержит только таблицу n-gram. Профиль экспертов уже в репозитории. Загрузка займёт около 28,9 ГБ, подготовка модели потребует ещё 18 ГБ.
 
 ```bash
 cmake -S engine -B build/qwen4 -DCMAKE_BUILD_TYPE=Release \
@@ -50,11 +50,19 @@ cmake -S engine -B build/qwen4 -DCMAKE_BUILD_TYPE=Release \
   -DSTRATA_GEOMETRY=q4_lite -DSTRATA_WINDOW_MAX_T=64
 cmake --build build/qwen4 --target strata -j3
 
-hf download alesha-pro/Qwen4-35B-A3B-GSQ-RCO-Uncensored-GGUF \
-  --revision 029c75da9a01cdffd7fe3146d24bc28c05737813 \
-  Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf \
-  ngram/Qwen4-35B-A3B-ngram-IQ4_NL.gguf \
-  dflash2-q4_0-sel4.pack expert-profile-40x256.bin --local-dir models/qwen4
+hf download ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF \
+  --revision 57c1c9fe6aeb68330d48cbe970f17e514896ba88 \
+  Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf --local-dir models/qwen4
+hf download unsloth/Qwen4-35B-A3B-GGUF \
+  --revision e1bd2361e113c6445bcacb4f1f9c8b99e46a2dda \
+  UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf --local-dir models/qwen4
+hf download RadixArk/Qwen4-35B-A3B-Dflash2 \
+  --revision e2d573467f835d61d460885e34eb2b0fdd52f187 \
+  model.safetensors config.json --local-dir models/qwen4/dflash2
+
+python terminal/tools/dflash2_pack.py models/qwen4/dflash2/model.safetensors \
+  models/qwen4/dflash2/config.json models/qwen4/dflash2-q4_0-sel4.pack \
+  --q4_0 --q4_0-selector
 python terminal/tools/qwen4_split_gguf.py \
   --gguf models/qwen4/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf \
   --out models/qwen4/trunk40.gguf
@@ -79,18 +87,18 @@ cmake -S engine/src/glimmer15 -B build/muse -DCMAKE_BUILD_TYPE=Release \
 cmake --build build/muse --target runner -j3
 ```
 
-В примере используется проверенный комплект [alesha-pro](https://huggingface.co/alesha-pro/Muse-Glimmer-1.5-30B-Uncensored-Strata) с моделью IQ3_S, драфтером DFlash-2 Q4_K на 1,65 ГБ и токенизатором Meta. Всего около 15,1 ГБ. Если оба GGUF и папка токенизатора `packed-int4/` уже лежат рядом, пропустите загрузку и передайте их общий каталог через `--model-dir`.
+Скачайте IQ3_S и драфтер Q4_K у ISTA-DASLab, а токенизатор у Meta. Команды загружают около 15,1 ГБ и фиксируют совместимую версию драфтера. Если оба GGUF и каталог `packed-int4/` уже лежат рядом, передайте их общий каталог через `--model-dir`.
 
 ```bash
-hf download alesha-pro/Muse-Glimmer-1.5-30B-Uncensored-Strata \
-  --revision c70ce50d73aa807db7d6bc582dacc2116dfd23db \
-  "gsq-rco-gguf/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf" \
-  "gsq-rco-gguf/dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf" \
-  packed-int4/tokenizer.json packed-int4/tokenizer_config.json \
-  packed-int4/chat_template.jinja packed-int4/config.json \
-  packed-int4/processor_config.json --local-dir models/muse
-ln -s ../packed-int4 models/muse/gsq-rco-gguf/packed-int4
-./gagarin muse --model-dir models/muse/gsq-rco-gguf
+hf download ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF \
+  --revision 50d3ef7c9a9df569ab7ada95cb9bd816bb9279e1 \
+  Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf \
+  dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf --local-dir models/muse
+hf download meta-models/Muse-Glimmer-1.5-30B-INT4 \
+  --revision a40eef960bfbb0afd41ced4ba1fc168f46d968bf \
+  tokenizer.json tokenizer_config.json chat_template.jinja \
+  config.json processor_config.json --local-dir models/muse/packed-int4
+./gagarin muse --model-dir models/muse
 ```
 
 Каталог по умолчанию — `~/.local/share/gagarin/muse`. Для окна 128K добавьте `--max-ctx 131072`. Для [обработки изображений на CPU](engine/src/glimmer15/runner/README.md) нужны дополнительные веса и пакеты Python.
@@ -126,4 +134,4 @@ curl -sS http://127.0.0.1:8080/v1/chat/completions \
 
 ## Сведения о проекте
 
-Gagarin — самостоятельный проект на основе [niksan/Strata](https://github.com/niksan/Strata), [alesha-pro/Strata](https://github.com/alesha-pro/Strata) и [Niko1221/Strata](https://github.com/Niko1221/Strata). Прежние руководства и установщики настольного приложения относятся к Strata. [Лицензия MIT](LICENSE) · [Лицензия Glimmer](engine/src/glimmer15/LICENSE) · [Сторонние компоненты](notices/)
+Gagarin — самостоятельный проект на основе [niksan/Strata](https://github.com/niksan/Strata) и [Niko1221/Strata](https://github.com/Niko1221/Strata). Прежние руководства и установщики настольного приложения относятся к Strata. [Лицензия MIT](LICENSE) · [Лицензия Glimmer](engine/src/glimmer15/LICENSE) · [Сторонние компоненты](notices/)

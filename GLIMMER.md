@@ -1,23 +1,23 @@
 # Glimmer engine reference
 
-See the [quick start](README.md) for the single-card profiles in this fork.
-For Apple Silicon, see [experimental macOS setup](README.md#macos).
+See the [quick start](README.md) for the single-card profiles in Gagarin.
+For Apple Silicon, see [experimental macOS setup](docs/muse-3090/guide.md#macos).
 The CUDA commands below also cover upstream features. Benchmarks and validation
-results in this reference are from [alesha-pro/Strata at bf17265](https://github.com/alesha-pro/Strata/tree/bf172658fe448c9697a03ee63ec41270eeee2924).
+results in this reference are from [Alexey Fateev’s original implementation at bf172658f](https://github.com/niksan/Gagarin/commit/bf172658fe448c9697a03ee63ec41270eeee2924).
 
 ![CUDA 13](https://img.shields.io/badge/CUDA-13-76b900)
 ![Ampere](https://img.shields.io/badge/Ampere-sm__86-26558a)
 ![GPUs](https://img.shields.io/badge/RTX_3090-1x_%7C_2x_%7C_4x-444444)
 
-Run Meta's packed INT4 model and DFlash-2 assistant on one 24 GB RTX 3090 or split text inference across two or four cards. The [standalone engine](engine/src/glimmer15) loads the original safetensors, verifies the file hashes and packs the matrices in memory. The HTTP endpoint also accepts still images. Image inference was tested on one RTX 3090. The desktop app and top-level launcher do not select this backend.
+Run Meta's packed INT4 model and DFlash-2 assistant on one 24 GB RTX 3090 or split text inference across two or four cards. The [standalone engine](engine/src/glimmer15) loads the original safetensors, verifies the file hashes and packs the matrices in memory. The HTTP endpoint also accepts still images. Image inference was tested on one RTX 3090. The commands below use the standalone runner directly.
 
 ## Quick start
 
 Use Linux x86-64, a CUDA 13 driver and toolkit with `nvcc` on PATH, a C++20 compiler with OpenMP, CMake 3.20+, OpenSSL development headers and Python 3.10+. On Ubuntu, the host build packages are `build-essential cmake libssl-dev python3-venv`. Keep `tp_probe` next to the runner.
 
 ```sh
-git clone https://github.com/niksan/Strata.git
-cd Strata/engine/src/glimmer15
+git clone https://github.com/niksan/Gagarin.git
+cd Gagarin/engine/src/glimmer15
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=86
 cmake --build build -j6
 python3 -m venv .venv
@@ -25,11 +25,14 @@ python3 -m venv .venv
 python -m pip install 'tokenizers==0.22.2' 'jinja2>=3.1.6,<4' 'huggingface_hub>=1,<2'
 ```
 
-The [model package](https://huggingface.co/alesha-pro/Muse-Glimmer-1.5-30B-Uncensored-Strata) contains the target, assistant and optional vector. Check the model license and usage policy. A Hugging Face snapshot with symlinks to cached blobs works too. The loader checks the opened files against the same size and hash pins.
+Download the [packed INT4 model](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4/tree/a40eef960bfbb0afd41ced4ba1fc168f46d968bf) and [DFlash-2 assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4-assistant/tree/1966a87abdb368b106ae19d1382667ecf6d0b928) from Meta. Check the model license and usage policy. A Hugging Face snapshot with symlinks to cached blobs works too. The loader checks the opened files against the same size and hash pins.
 
 ```sh
 MODEL="$PWD/models/glimmer"
-hf download alesha-pro/Muse-Glimmer-1.5-30B-Uncensored-Strata --revision 1e3cad120af5eb8b54b021ffd9ad09233bb64f55 --local-dir "$MODEL"
+hf download meta-models/Muse-Glimmer-1.5-30B-INT4 \
+  --revision a40eef960bfbb0afd41ced4ba1fc168f46d968bf --local-dir "$MODEL/packed-int4"
+hf download meta-models/Muse-Glimmer-1.5-30B-INT4-assistant \
+  --revision 1966a87abdb368b106ae19d1382667ecf6d0b928 --local-dir "$MODEL/packed-int4-assistant"
 python glimmer_serve.py chat --model-dir "$MODEL" --gpus 1 --prompt 'What is 37 times 19? Answer in digits only.'
 ```
 
@@ -47,9 +50,7 @@ MIX uses BF16 inputs for the attention output and MLP down projections. The othe
 
 ### Optional control vector
 
-[Vector release page](https://huggingface.co/alesha-pro/Muse-Glimmer-1.5-30B-Uncensored-Strata) · [GGUF format and layer indexing](engine/src/glimmer15/runner/README.md#optional-projection)
-
-The vector is off by default. To enable it, run the following command. Only the direction file uses GGUF. Both sets of weights remain unchanged.
+The optional control vector is off by default. Supply a separate file following the [GGUF format and layer indexing](engine/src/glimmer15/runner/README.md#optional-projection). The example assumes you have placed the file in the model directory. Both sets of weights remain unchanged.
 
 ```sh
 VECTOR="$MODEL/Muse-Glimmer-1.5-30B-refusal-direction.gguf"
@@ -201,6 +202,6 @@ The synthetic graph checks block routing, both ends of the projection range, dra
 
 ## Credits and licenses
 
-Meta provides Muse Glimmer 1.5, the packed INT4 weights, tokenizer, chat template and DFlash-2 assistant. The project builds on [Strata](https://github.com/Niko1221/Strata) and the earlier d0rc/Strata work credited in the [Mistral branch](https://github.com/alesha-pro/Strata/tree/mistral5-nano-sm86). [alesha-pro](https://github.com/alesha-pro) maintains the upstream Ampere branch.
+Meta provides Muse Glimmer 1.5, the packed INT4 weights, tokenizer, chat template and DFlash-2 assistant. The project builds on [Strata](https://github.com/Niko1221/Strata) and earlier work by d0rc/Strata. Alexey Fateev contributed the [Ampere implementation](https://github.com/niksan/Gagarin/commit/bf172658fe448c9697a03ee63ec41270eeee2924). See the [third-party notices](notices/).
 
 The engine retains the original [MIT license](engine/src/glimmer15/LICENSE). The bundled [JSON library](engine/src/glimmer15/third_party/nlohmann/LICENSE.MIT) has its own MIT notice. Model files are distributed separately under their own license and usage policy.

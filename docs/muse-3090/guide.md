@@ -9,8 +9,8 @@
 Tested on Linux x86‑64 with one 24 GB RTX 3090 and 32 GB of system RAM. You need a compatible NVIDIA driver, CUDA Toolkit 13 with `nvcc` on PATH, CMake 3.20+, a C++20 compiler with OpenMP, OpenSSL development headers and Python 3.10+ with `venv`. On Ubuntu the host build packages are `build-essential`, `cmake`, `libssl-dev` and `python3-venv`.
 
 ```bash
-git clone https://github.com/niksan/Strata.git Strata-Muse
-cd Strata-Muse
+git clone https://github.com/niksan/Gagarin.git
+cd Gagarin
 ./muse.sh setup
 ./muse.sh download
 ./muse.sh serve 64k
@@ -18,7 +18,7 @@ cd Strata-Muse
 
 [The launcher](../../muse.sh) builds the standalone runner in `engine/src/glimmer15/build` and creates a Python environment next to it in `.venv`. No `sudo` is required. The script leaves the driver and other Strata installations alone.
 
-- Run `./muse.sh download --dry-run` to check the download size. The [pinned package](https://huggingface.co/alesha-pro/Muse-Glimmer-1.5-30B-Uncensored-Strata/tree/1e3cad120af5eb8b54b021ffd9ad09233bb64f55) takes about 17.8 GB under `models/glimmer`. Review the model license and usage policy.
+- Run `./muse.sh download --dry-run` to check the download size. Meta’s [packed INT4 model](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4/tree/a40eef960bfbb0afd41ced4ba1fc168f46d968bf) and [DFlash‑2 assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4-assistant/tree/1966a87abdb368b106ae19d1382667ecf6d0b928) take about 17.8 GB under `models/glimmer`. Review the model license and usage policy.
 - **Already have the weights?** Skip the download and run `export MODEL_DIR=/path/to/model` in each terminal. That directory must contain `packed-int4` and `packed-int4-assistant`.
 - Stop the server with Ctrl+C before switching presets. Pick one of the commands below for interactive chat or a longer context.
 
@@ -34,10 +34,14 @@ To reproduce the banner result, download the weights below and use the [optimize
 
 For a new checkout, follow the quick start through the weight download. To update an existing checkout, run `git pull --ff-only` and rerun `./muse.sh setup`.
 
-Keep the same model root for the tokenizer. Download the [IQ3_S target and Q4_K draft](https://huggingface.co/alesha-pro/Muse-Glimmer-1.5-30B-Uncensored-Strata/tree/1558021f127af3bf4450b05a541c8497537e610c/gsq-rco-gguf) separately or reuse local copies. Point `GGUF` at their directory. For 512K, replace `1m` with `512k`. GGUF uses host memory for input embeddings by default. Omit `--host-embed`.
+Keep the same model root for the tokenizer. Download the [IQ3_S target and Q4_K draft](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF/tree/50d3ef7c9a9df569ab7ada95cb9bd816bb9279e1) separately or reuse local copies. Point `GGUF` at their directory. For 512K, replace `1m` with `512k`. GGUF uses host memory for input embeddings by default. Omit `--host-embed`.
 
 ```bash
-GGUF=/path/to/gsq-rco-gguf
+GGUF="${MODEL_DIR:-$PWD/models/glimmer}/gsq-rco-gguf"
+engine/src/glimmer15/.venv/bin/hf download ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF \
+  --revision 50d3ef7c9a9df569ab7ada95cb9bd816bb9279e1 \
+  Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf \
+  dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf --local-dir "$GGUF"
 ./muse.sh serve 1m --reasoning-effort high --max-tokens 0 \
   --gguf "$GGUF/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf" \
   --draft-gguf "$GGUF/dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf" --kv-type int8
@@ -81,7 +85,7 @@ curl -sS http://127.0.0.1:18000/v1/chat/completions \
 
 On one GPU the draft stays active at **any temperature from 0 to 2**. Chat and API requests use [Meta’s recommended Muse Glimmer 1.5 settings](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) by default — **`temperature=1.0`, `top_p=0.95`, `top_k=64`**. For greedy decoding, pass `--temperature 0` at startup or send `"temperature": 0` in the request.
 
-The [alesha-pro revision this fork builds on](https://github.com/alesha-pro/Strata/blob/bf172658fe448c9697a03ee63ec41270eeee2924/engine/src/glimmer15/runner/glimmer_runner.cu#L1384) switches Muse to single-token decoding at every positive temperature. Here DFlash‑2 continues to propose tokens, and Muse samples the final output.
+The [original Ampere implementation](https://github.com/niksan/Gagarin/blob/bf172658fe448c9697a03ee63ec41270eeee2924/engine/src/glimmer15/runner/glimmer_runner.cu#L1384) switches Muse to single-token decoding at every positive temperature. Here DFlash‑2 continues to propose tokens, and Muse samples the final output.
 
 This example uses the default sampling settings with high reasoning effort.
 
@@ -144,7 +148,7 @@ The check puts random codes at 5%, 25%, 50%, 75% and 95% of the records. It asks
 
 ## WSL 2
 
-Experimental Linux setup on Windows. The [native app](../../README.md#windows-x64) runs without WSL.
+Experimental Linux setup on Windows. The [native app](https://github.com/niksan/Strata/releases/tag/windows-v0.2.46.4) runs without WSL.
 
 These steps run the `muse.sh` server in Ubuntu. We measured its 512K and 1M presets on Linux. We haven’t tested the fork on WSL.
 
@@ -170,8 +174,8 @@ In the same Ubuntu shell, follow the [Linux steps](#linux) starting with `git cl
 **Experimental. We haven’t tested this integration on a Mac.** You need Apple Silicon, macOS 15 or later, Git and native arm64 Python 3.10+ with `venv`. Intel Macs and Python under Rosetta are unsupported.
 
 ```bash
-git clone https://github.com/niksan/Strata.git Strata-Muse
-cd Strata-Muse
+git clone https://github.com/niksan/Gagarin.git
+cd Gagarin
 ./muse.sh setup
 ./muse.sh download
 ./muse.sh chat 64k --reasoning-effort high --prompt 'What is 37 times 19?'
@@ -188,8 +192,8 @@ Once the server is ready, open a second terminal in the checkout and run `./muse
 
 ## Scope and credits
 
-This fork builds on [alesha-pro/Strata at bf17265](https://github.com/alesha-pro/Strata/tree/bf172658fe448c9697a03ee63ec41270eeee2924) and [Niko1221/Strata](https://github.com/Niko1221/Strata). [Meta's model card](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4) describes long-context support. The upper limit here comes from `max_position_embeddings` in the text model configuration.
+Gagarin builds on [Alexey Fateev’s Ampere implementation at bf172658f](https://github.com/niksan/Gagarin/commit/bf172658fe448c9697a03ee63ec41270eeee2924) and [Niko1221/Strata](https://github.com/Niko1221/Strata). [Meta's model card](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4) describes long-context support. The upper limit here comes from `max_position_embeddings` in the text model configuration.
 
-On CUDA, contexts above 256K require one GPU and DFlash‑2. Both packed INT4 with q4 KV and GGUF with INT8 KV support up to 1M. Multi-GPU and offline plans retain the earlier cap. The stock desktop app and `strata launch` do not select this backend. The [niksan Windows build](../../README.md#windows-x64) supports IQ3_S up to 512K. The original Qwen code is also in this repository.
+On CUDA, contexts above 256K require one GPU and DFlash‑2. Both packed INT4 with q4 KV and GGUF with INT8 KV support up to 1M. Multi-GPU and offline plans retain the earlier cap. The stock desktop app and `strata launch` do not select this backend. The [niksan Windows build](https://github.com/niksan/Strata/releases/tag/windows-v0.2.46.4) supports IQ3_S up to 512K. The original Qwen code is also in this repository.
 
-[Runner reference](../../engine/src/glimmer15/runner/README.md) · [Glimmer manual and upstream benchmarks](../../GLIMMER.md) · [Upstream Qwen guide](../../QWEN.md) · [Engine license](../../engine/src/glimmer15/LICENSE)
+[Runner reference](../../engine/src/glimmer15/runner/README.md) · [Glimmer manual and upstream benchmarks](../../GLIMMER.md) · [Qwen4 guide](../../QWEN.md) · [Engine license](../../engine/src/glimmer15/LICENSE)

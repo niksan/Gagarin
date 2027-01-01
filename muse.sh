@@ -5,7 +5,8 @@ root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 engine="$root/engine/src/glimmer15"
 python="$engine/.venv/bin/python"
 model="${MODEL_DIR:-$root/models/glimmer}"
-revision=1e3cad120af5eb8b54b021ffd9ad09233bb64f55
+int4_revision=a40eef960bfbb0afd41ced4ba1fc168f46d968bf
+assistant_revision=1966a87abdb368b106ae19d1382667ecf6d0b928
 platform="$(uname -s)"
 
 usage() {
@@ -71,10 +72,13 @@ if [[ "$1" == download ]]; then
         exit 2
     fi
     if [[ "$platform" == Darwin ]]; then
-        exec "$python" -B "$engine/glimmer_metal.py" download "$model" "$revision" "$@"
+        exec "$python" -B "$engine/glimmer_metal.py" download "$model" "$int4_revision" "$@"
     fi
-    exec "$engine/.venv/bin/hf" download alesha-pro/Muse-Glimmer-1.5-30B-Uncensored-Strata \
-        --revision "$revision" --local-dir "$model" "$@"
+    hf="$engine/.venv/bin/hf"
+    "$hf" download meta-models/Muse-Glimmer-1.5-30B-INT4 \
+        --revision "$int4_revision" --local-dir "$model/packed-int4" "$@"
+    exec "$hf" download meta-models/Muse-Glimmer-1.5-30B-INT4-assistant \
+        --revision "$assistant_revision" --local-dir "$model/packed-int4-assistant" "$@"
 fi
 command="$1"
 case "${2:-}" in

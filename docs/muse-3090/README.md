@@ -76,11 +76,11 @@ The short request ran first on each server, followed by the long request with pr
 ### Reproduce the test
 
 - Linux x86‑64, AMD Ryzen 5 3600, 32 GB RAM, one RTX 3090 24 GB, driver 580.196.07, CUDA Toolkit 13.4.92, Python 3.14.4.
-- [Pinned weights](https://huggingface.co/alesha-pro/Muse-Glimmer-1.5-30B-Uncensored-Strata/tree/1e3cad120af5eb8b54b021ffd9ad09233bb64f55) in the original packed INT4 format, DFlash‑2, q4 KV, A8, FP32 and one client. The measured runs enabled the optional control vector at scale 1.0 on layers 1–51. The launcher leaves it off by default.
+- [Pinned weights](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4/tree/a40eef960bfbb0afd41ced4ba1fc168f46d968bf) in Meta’s original packed INT4 format, [DFlash‑2](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4-assistant/tree/1966a87abdb368b106ae19d1382667ecf6d0b928), q4 KV, A8, FP32 and one client. The measured runs enabled the optional control vector at scale 1.0 on layers 1–51. The launcher leaves it off by default. The [vector file](../../GLIMMER.md#optional-control-vector) must be supplied separately.
 - `xhigh`, temperature 0, `top_k=1`, `prefix_cache=false`, 16,384 tokens reserved for output and another 16 slots for speculative decoding. Prefill width 256, attention chunks of 1,024 tokens. All three profiles mapped input embeddings from host RAM.
 - The 1M server used [b18f06b](https://github.com/niksan/Strata/tree/b18f06be58460ffb15d9200eb306c956260e1c78). The 64K and 512K servers used [4ce4662](https://github.com/niksan/Strata/tree/4ce46629ba90577faec6f2be4e234f93f9aa5b67), which adds API throughput reporting, a download preview and documentation. Both commits use the same CUDA code and context test. An initial 64K run stopped before the long response. The tables use the complete rerun.
 
-After [setup](../../README.md#quick-start), start the server from the repository root. To try the other presets, substitute `64k` or `512k` for `1m` in both terminals. Stop the previous server with Ctrl+C before changing profiles.
+After [setup](guide.md#linux), start the server from the repository root. To try the other presets, substitute `64k` or `512k` for `1m` in both terminals. Stop the previous server with Ctrl+C before changing profiles.
 
 ```bash
 export CUDA_VISIBLE_DEVICES=0 CUDA_MODULE_LOADING=EAGER OMP_NUM_THREADS=8

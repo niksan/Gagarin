@@ -9,8 +9,8 @@
 Проверено на Linux x86‑64 с RTX 3090 24 ГБ и 32 ГБ RAM. Нужны драйвер NVIDIA, CUDA Toolkit 13 с `nvcc` в PATH, CMake 3.20+, компилятор C++20 с OpenMP, заголовки OpenSSL и Python 3.10+ с `venv`. На Ubuntu для сборки используются `build-essential`, `cmake`, `libssl-dev` и `python3-venv`.
 
 ```bash
-git clone https://github.com/niksan/Strata.git Strata-Muse
-cd Strata-Muse
+git clone https://github.com/niksan/Gagarin.git
+cd Gagarin
 ./muse.sh setup
 ./muse.sh download
 ./muse.sh serve 64k
@@ -18,7 +18,7 @@ cd Strata-Muse
 
 [Скрипт](../../muse.sh) собирает отдельный CUDA-движок в `engine/src/glimmer15/build` и создаёт Python-окружение рядом в `.venv`. Команды выполняются без `sudo`. Скрипт не устанавливает драйвер и не меняет настройки других серверов Strata.
 
-- `./muse.sh download --dry-run` покажет объём загрузки. Полный [набор весов](https://huggingface.co/alesha-pro/Muse-Glimmer-1.5-30B-Uncensored-Strata/tree/1e3cad120af5eb8b54b021ffd9ad09233bb64f55) занимает около 17,8 ГБ в `models/glimmer`. Учитывайте лицензию и правила использования модели.
+- `./muse.sh download --dry-run` покажет объём загрузки. [Модель packed INT4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4/tree/a40eef960bfbb0afd41ced4ba1fc168f46d968bf) и [драфтер DFlash‑2](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4-assistant/tree/1966a87abdb368b106ae19d1382667ecf6d0b928) от Meta занимают около 17,8 ГБ в `models/glimmer`. Учитывайте лицензию и правила использования модели.
 - Если веса уже есть, пропустите загрузку. Выполните `export MODEL_DIR=/путь/к/модели` в каждом используемом терминале. В этом каталоге должны лежать папки `packed-int4` и `packed-int4-assistant`.
 - Для смены профиля остановите предыдущий сервер через Ctrl+C. Выберите одну команду ниже. Команда `chat` сразу открывает диалог в терминале.
 
@@ -34,10 +34,14 @@ cd Strata-Muse
 
 В новом каталоге сначала выполните шаги быстрой установки до запуска сервера. Для обновления имеющегося форка выполните `git pull --ff-only` и повторите `./muse.sh setup`.
 
-Оставьте каталог модели с токенизатором. Скачайте отдельно [IQ3_S и драфтер Q4_K](https://huggingface.co/alesha-pro/Muse-Glimmer-1.5-30B-Uncensored-Strata/tree/1558021f127af3bf4450b05a541c8497537e610c/gsq-rco-gguf) или укажите в `GGUF` каталог с уже скачанными файлами. Для окна 512К замените `1m` на `512k`. С GGUF входные эмбеддинги по умолчанию хранятся в RAM. Флаг `--host-embed` указывать не нужно.
+Оставьте каталог модели с токенизатором. Скачайте отдельно [IQ3_S и драфтер Q4_K](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF/tree/50d3ef7c9a9df569ab7ada95cb9bd816bb9279e1) или укажите в `GGUF` каталог с уже скачанными файлами. Для окна 512К замените `1m` на `512k`. С GGUF входные эмбеддинги по умолчанию хранятся в RAM. Флаг `--host-embed` указывать не нужно.
 
 ```bash
-GGUF=/path/to/gsq-rco-gguf
+GGUF="${MODEL_DIR:-$PWD/models/glimmer}/gsq-rco-gguf"
+engine/src/glimmer15/.venv/bin/hf download ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF \
+  --revision 50d3ef7c9a9df569ab7ada95cb9bd816bb9279e1 \
+  Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf \
+  dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf --local-dir "$GGUF"
 ./muse.sh serve 1m --reasoning-effort high --max-tokens 0 \
   --gguf "$GGUF/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf" \
   --draft-gguf "$GGUF/dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf" --kv-type int8
@@ -83,7 +87,7 @@ curl -sS http://127.0.0.1:18000/v1/chat/completions \
 
 На одной видеокарте DFlash‑2 работает **при любой температуре от 0 до 2**. В чате и API по умолчанию действуют [рекомендации Meta для Muse Glimmer 1.5](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) — **`temperature=1.0`, `top_p=0.95`, `top_k=64`**. Для жадной генерации передайте `--temperature 0` при запуске или `"temperature": 0` в запросе.
 
-В [версии alesha-pro, на которой основан форк](https://github.com/alesha-pro/Strata/blob/bf172658fe448c9697a03ee63ec41270eeee2924/engine/src/glimmer15/runner/glimmer_runner.cu#L1384), любая температура выше нуля переключает Muse на последовательную генерацию. В этом форке при той же температуре DFlash‑2 продолжает предлагать токены, а окончательный выбор делает Muse.
+В [исходной версии для Ampere](https://github.com/niksan/Gagarin/blob/bf172658fe448c9697a03ee63ec41270eeee2924/engine/src/glimmer15/runner/glimmer_runner.cu#L1384), любая температура выше нуля переключает Muse на последовательную генерацию. В Gagarin при той же температуре DFlash‑2 продолжает предлагать токены, а окончательный выбор делает Muse.
 
 В этом примере сервер использует рекомендуемые параметры и уровень рассуждений `high`.
 
@@ -93,7 +97,7 @@ curl -sS http://127.0.0.1:18000/v1/chat/completions \
 
 В запросе к API можно заменить любой параметр. При положительной температуре работу DFlash‑2 видно по полям `timings.sample_dflash: true` и `timings.mode: "graph"`. Поле `timings.tau` показывает среднее число токенов за раунд. Для сравнения с последовательной генерацией запустите сервер с `--serial-sampling`. На нескольких видеокартах или с `--no-draft` при положительной температуре движок сам выберет последовательную генерацию.
 
-В скрипте выбраны `xhigh` и лимит ответа 16 384 токена, включая рассуждения. С параметрами `--reasoning-effort high --max-tokens 0` сервер выберет high и разрешит ответу занять остаток окна за вычетом 16 позиций. Клиент может ограничить длину ответа в запросе. Вектор из набора весов по умолчанию выключен.
+В скрипте выбраны `xhigh` и лимит ответа 16 384 токена, включая рассуждения. С параметрами `--reasoning-effort high --max-tokens 0` сервер выберет high и разрешит ответу занять остаток окна за вычетом 16 позиций. Клиент может ограничить длину ответа в запросе. Дополнительный [управляющий вектор](../../GLIMMER.md#optional-control-vector) загружается отдельно и по умолчанию выключен.
 
 ## Память
 
@@ -145,7 +149,7 @@ curl -sS http://127.0.0.1:18000/v1/chat/completions \
 
 ## WSL 2
 
-Экспериментальный запуск Linux-версии под Windows. [Нативная сборка](../../README.ru.md#windows-x64) работает без WSL.
+Экспериментальный запуск Linux-версии под Windows. [Нативная сборка](https://github.com/niksan/Strata/releases/tag/windows-v0.2.46.4) работает без WSL.
 
 Эта инструкция запускает сервер `muse.sh` в Ubuntu. Замеры режимов 512К и 1М для этого сервера проводились в Linux. Под WSL этот форк пока не проверяли.
 
@@ -171,8 +175,8 @@ nvcc --version
 **Экспериментально. На реальном Mac пока не проверяли.** Нужны Mac с Apple Silicon, macOS 15 или новее, Git и Python 3.10+ для arm64 с `venv`. Intel Mac и запуск Python через Rosetta не поддерживаются.
 
 ```bash
-git clone https://github.com/niksan/Strata.git Strata-Muse
-cd Strata-Muse
+git clone https://github.com/niksan/Gagarin.git
+cd Gagarin
 ./muse.sh setup
 ./muse.sh download
 ./muse.sh chat 64k --reasoning-effort high --prompt 'What is 37 times 19?'
@@ -189,8 +193,8 @@ cd Strata-Muse
 
 ## Основа и ограничения
 
-Форк основан на [alesha-pro/Strata, bf17265](https://github.com/alesha-pro/Strata/tree/bf172658fe448c9697a03ee63ec41270eeee2924) и [Niko1221/Strata](https://github.com/Niko1221/Strata). [Meta описывает поддержку длинного контекста](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4) у самой модели. В этом форке верхняя граница взята из `max_position_embeddings` текстового конфига весов.
+Gagarin основан на [реализации Алексея Фатеева для Ampere, bf172658f](https://github.com/niksan/Gagarin/commit/bf172658fe448c9697a03ee63ec41270eeee2924) и [Niko1221/Strata](https://github.com/Niko1221/Strata). [Meta описывает поддержку длинного контекста](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4) у самой модели. В этом форке верхняя граница взята из `max_position_embeddings` текстового конфига весов.
 
-На CUDA для окна свыше 256К нужна одна карта и DFlash‑2. Окно до 1М поддерживают и packed INT4 с KV в q4, и GGUF с KV в INT8. Для нескольких GPU и офлайн-планов сохранён прежний предел. Штатная Strata и `strata launch` не выбирают этот движок. [Сборка niksan для Windows](../../README.ru.md#windows-x64) поддерживает профиль IQ3_S с окном до 512К. См. [подробности запуска](../../engine/src/glimmer15/runner/README.md), [англоязычное руководство и исходные замеры Алексея](../../GLIMMER.md) и [лицензию движка](../../engine/src/glimmer15/LICENSE).
+На CUDA для окна свыше 256К нужна одна карта и DFlash‑2. Окно до 1М поддерживают и packed INT4 с KV в q4, и GGUF с KV в INT8. Для нескольких GPU и офлайн-планов сохранён прежний предел. Штатная Strata и `strata launch` не выбирают этот движок. [Сборка niksan для Windows](https://github.com/niksan/Strata/releases/tag/windows-v0.2.46.4) поддерживает профиль IQ3_S с окном до 512К. См. [подробности запуска](../../engine/src/glimmer15/runner/README.md), [англоязычное руководство и исходные замеры Алексея](../../GLIMMER.md) и [лицензию движка](../../engine/src/glimmer15/LICENSE).
 
-Исходный движок Qwen также сохранён в этом репозитории. См. [инструкции и замеры Алексея для Qwen](../../QWEN.md).
+См. также [источники весов Qwen4 и архивные замеры](../../QWEN.md).

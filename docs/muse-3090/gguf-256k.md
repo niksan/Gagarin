@@ -4,7 +4,7 @@
 
 ## Try a larger GGUF
 
-Build the [standalone CUDA runner](../../README.md#quick-start) with `./muse.sh setup`. Keep the model directory for its tokenizer. Use a compatible 52-layer Muse target and the Q4_K DFlash-2 draft. Set `TARGET` and `DRAFT` to local file paths.
+Build the [standalone CUDA runner](guide.md#linux) with `./muse.sh setup`. Keep the model directory for its tokenizer. Use a compatible 52-layer Muse target and the Q4_K DFlash-2 draft. Set `TARGET` and `DRAFT` to local file paths.
 
 ```bash
 ./muse.sh serve 256k --gguf "$TARGET" --draft-gguf "$DRAFT" \
@@ -24,7 +24,7 @@ All five options default to off. They require a single CUDA GPU, a GGUF target a
 
 ## Five quantizations
 
-December 27–28, 2026. All runs used the local niksan/Strata CUDA runner. The control added GGUF embedding conversion and weight staging to a6e7cc9f1. This was an internal comparison of two builds of the fork. The separate [512K coding results](../../README.md#40-coding-tasks) compare against upstream.
+December 27–28, 2026. All runs used the local niksan/Strata CUDA runner. The control added GGUF embedding conversion and weight staging to a6e7cc9f1. This was an internal comparison of two builds of the fork. The separate [512K coding results](benchmarks.md#40-coding-tasks) compare against upstream.
 
 | Control target | FFN layers in RAM | Correct | Prefill, tok/s | Decode, tok/s |
 |---|---:|---:|---:|---:|
@@ -55,7 +55,7 @@ All 59 pairs matched on the complete generated token ID sequences, including rea
 ## Method and files
 
 * [LongBench v2](https://huggingface.co/datasets/zai-org/LongBench-v2), all 19 Dialogue history QA questions, [authors' zero-shot template and answer parser](https://github.com/THUDM/LongBench/tree/2e00731f8d0bff23dc4325161044d0ed8af94c1e). One full history per question, 114,477–118,341 input tokens. This subset uses local sampling settings and is separate from the leaderboard.
-* [IQ3_S and Q4_K draft](https://huggingface.co/alesha-pro/Muse-Glimmer-1.5-30B-Uncensored-Strata), [both Q5 variants and Q8_0](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF/tree/3fd47b689ebdc2e160b537717cae869a85e1811a), [Q6_K](https://huggingface.co/AtomicChat/Muse-Glimmer-1.5-30B-GGUF/tree/1afcb99ff4ce4c5071354418836ea2819b5e2911).
+* [IQ3_S and Q4_K draft](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF/tree/50d3ef7c9a9df569ab7ada95cb9bd816bb9279e1), [both Q5 variants and Q8_0](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF/tree/3fd47b689ebdc2e160b537717cae869a85e1811a), [Q6_K](https://huggingface.co/AtomicChat/Muse-Glimmer-1.5-30B-GGUF/tree/1afcb99ff4ce4c5071354418836ea2819b5e2911).
 * One slot, 262,144 positions, INT8 KV, high, temperature 1, top-p 0.95, top-k 64, seed 42, remaining context for generation. The same DFlash-2 draft, pair scale 0.5, fast tree attention and adaptive prefill on both sides. No prefix reuse between questions.
 * Divide total input tokens by total prefill seconds. For decode, divide total generated tokens excluding the first token of each response by total decode seconds. [95 control measurements](gguf-256k.csv) · [59 paired comparisons](gguf-256k-pairs.csv). The CSV files contain counters and question IDs only.
 

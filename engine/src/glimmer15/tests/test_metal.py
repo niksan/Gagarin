@@ -78,11 +78,11 @@ class MetalTest(unittest.TestCase):
         with patch.object(metal.subprocess, "run") as run:
             metal.download(self.root, "tokenizer-revision", True)
         tok, gguf = [call.args[0] for call in run.call_args_list]
-        self.assertIn("tokenizer-revision", tok)
-        self.assertEqual(tok[3:6], ["packed-int4/" + f for f in metal.TOKENIZER])
+        self.assertEqual(tok[2:], ["meta-models/Muse-Glimmer-1.5-30B-INT4", *metal.TOKENIZER,
+                                   "--revision", "tokenizer-revision", "--local-dir",
+                                   str(self.root / "packed-int4"), "--dry-run"])
         self.assertEqual(gguf[2:], [metal.REPO, metal.TARGET, metal.DRAFT, "--revision",
                                     metal.REVISION, "--local-dir", str(self.target.parent), "--dry-run"])
-        self.assertIn("--dry-run", tok)
 
     def test_context_and_weights(self):
         for capacity in (65536, 524288, 1048576):
