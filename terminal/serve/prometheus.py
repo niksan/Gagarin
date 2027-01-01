@@ -158,3 +158,57 @@ def strata(m: dict, out: list, lab: str):
     metric("cpu", "gauge", "CPU busy, percent (hardware.cpu).", hw.get("cpu"))
     metric("ram_used_bytes", "gauge", "RAM in use (hardware.ram_used).", hw.get("ram_used"))
     metric("ram_total_bytes", "gauge", "RAM (hardware.ram_total).", hw.get("ram_total"))
+
+
+def llama_counters(totals):
+    # llama.cpp counts newly read prompt tokens and measures time in seconds.
+    return (totals["prompt_tokens"] - totals["reused"], totals["prompt_ms"] / 1000,
+            totals["output_tokens"], totals["decode_ms"] / 1000)
+
+
+def render_llama(status, t, running, loaded, cc, previous, current):
+    """Render an immutable /metrics/prometheus snapshot. Rates span two consecutive scrapes."""
+    prompt_n, prompt_s, predicted_n, decode_s = current
+    was_prompt_n, was_prompt_s, was_predicted_n, was_decode_s = previous
+    d_prompt_n, d_prompt_s = prompt_n - was_prompt_n, prompt_s - was_prompt_s
+    d_predicted_n, d_decode_s = predicted_n - was_predicted_n, decode_s - was_decode_s
+    rows = [
+        ("llamacpp:prompt_tokens_total", "counter", "Prompt tokens read", prompt_n),
+        ("llamacpp:prompt_tokens_cached_total", "counter", "Prompt tokens the conversation cache already held",
+         t["reused"]),
+        ("llamacpp:prompt_seconds_total", "counter", "Prompt read time", prompt_s),
+        ("llamacpp:tokens_predicted_total", "counter", "Tokens generated", t["output_tokens"]),
+        ("llamacpp:tokens_predicted_seconds_total", "counter", "Generation time", decode_s),
+        ("llamacpp:prompt_tokens_seconds", "gauge", "Average prompt read throughput in tokens/s, since the last scrape",
+         d_prompt_n / d_prompt_s if d_prompt_s > 0 else 0),
+        ("llamacpp:predicted_tokens_seconds", "gauge", "Average generation throughput in tokens/s, since the last scrape",
+         d_predicted_n / d_decode_s if d_decode_s > 0 else 0),
+        ("llamacpp:requests_processing", "gauge", "Requests running", running),
+        ("llamacpp:requests_deferred", "gauge", "Requests waiting their turn", status.get("queued") or 0),
+        ("strata:requests_total", "counter", "Requests finished", t["requests"]),
+        ("strata:drafts_offered_total", "counter", "Speculative draft tokens offered", t["drafts_offered"]),
+        ("strata:drafts_accepted_total", "counter", "Speculative draft tokens accepted", t["drafts_accepted"]),
+        ("strata:tool_calls_unread_total", "counter", "<tool_call> blocks returned as text (an undeclared name or a form the template does not use)",
+         t.get("tool_calls_unread", 0)),
+        ("strata:tool_markup_retries_total", "counter", "Replies that ended in tool-call markup that is no call and were written again once (STRATA_TOOL_MARKUP_RETRY)",
+         t.get("tool_markup_retries", 0)),
+        ("strata:tool_args_repaired_total", "counter", "Tool call arguments (a JSON array or object) that were damaged and read as written",
+         t.get("tool_args_repaired", 0)),
+        ("strata:model_loaded", "gauge", "1 while the model is loaded", int(loaded)),
+    ]
+    # #6081: the conversation cache from the engine's log: parks, restores, evictions and the refused parks by reason
+    rows += [
+        ("strata:conversation_cache_parked", "gauge", "Conversations parked now", cc["parked"]),
+        ("strata:conversation_cache_parks_total", "counter", "Conversations parked", cc["parks"]),
+        ("strata:conversation_cache_restores_total", "counter", "Parked conversations restored", cc["restores"]),
+        ("strata:conversation_cache_evictions_total", "counter", "Parked conversations evicted", cc["evictions"]),
+    ]
+    refused = "strata:conversation_cache_refused_total"
+    by_kind = t.get("drafts_by_kind") or {}
+    kinds = "".join(f"# HELP strata:drafts_{w}_by_kind_total Speculative draft tokens {w}, by their source\n"
+                    f"# TYPE strata:drafts_{w}_by_kind_total counter\n" +
+                    "".join(f'strata:drafts_{w}_by_kind_total{{kind="{k}"}} {by_kind[k][w]}\n' for k in sorted(by_kind))
+                    for w in ("offered", "accepted"))
+    return ("".join(f"# HELP {name} {help_}\n# TYPE {name} {kind}\n{name} {value}\n" for name, kind, help_, value in rows) +
+            f"# HELP {refused} Conversations the cache did not park, by reason\n# TYPE {refused} counter\n" +
+            "".join(f'{refused}{{reason="{r}"}} {n}\n' for r, n in sorted(cc["refused"].items())) + kinds)

@@ -428,11 +428,51 @@ def request_timings(prompt_tokens: int, generated: int, last: dict) -> dict | No
                if last.get("drafts_offered") is not None else {})}
 
 
+DRAFT_KINDS = ("mtp", "lookup", "dflash2")
+
+
+def initial_totals(since: float) -> dict:
+    return {"since": since, "requests": 0, "prompt_tokens": 0, "reused": 0, "output_tokens": 0,
+            "prompt_ms": 0.0, "decode_ms": 0.0, "drafts_offered": 0, "drafts_accepted": 0,
+            "drafts_by_kind": {k: {"offered": 0, "accepted": 0} for k in DRAFT_KINDS}}
+
+
+def _add_drafts(by_kind, counts):
+    for name, row in counts.items():
+        total = by_kind.setdefault(name, {"offered": 0, "accepted": 0})
+        total["offered"] += row["offered"]
+        total["accepted"] += row["accepted"]
+
+
+def add_completed(totals: dict, prompt: int, output: int, last: dict) -> None:
+    """One accepted HTTP request, including all its native continuations."""
+    totals["requests"] += 1
+    totals["prompt_tokens"] += prompt
+    totals["output_tokens"] += output
+    for key in ("reused", "prompt_ms", "decode_ms", "drafts_offered", "drafts_accepted"):
+        totals[key] += last.get(key) or 0
+    _add_drafts(totals["drafts_by_kind"], last.get("drafts_by_kind") or {})
+
+
+def snapshot_totals(totals: dict) -> dict:
+    """Copy the nested counters while the caller still owns the status lock."""
+    snapshot = totals.copy()
+    if "drafts_by_kind" in totals:
+        snapshot["drafts_by_kind"] = {name: counts.copy() for name, counts in totals["drafts_by_kind"].items()}
+    return snapshot
+
+
 def request_stats(segments: list[dict]) -> dict:
     """Keep input/cache accounting at the original API boundary and total native work across continuations."""
     if not segments:
         return {}
     result = dict(segments[-1])
+    if len(segments) > 1:
+        counts = {}
+        for segment in segments:
+            _add_drafts(counts, segment.get("drafts_by_kind") or {})
+        if counts:
+            result["drafts_by_kind"] = counts
     for key in ("reused", "prompt_read", "chunk"):
         if key in segments[0]:
             result[key] = segments[0][key]

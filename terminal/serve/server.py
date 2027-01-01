@@ -138,6 +138,10 @@ from serve.server_parts.core import (  # noqa: F401  (moved unchanged, file spli
     _WIN_DEVICES,
     _line_start,
     add_carry,
+    DRAFT_KINDS,
+    add_completed,
+    initial_totals,
+    snapshot_totals,
     allowed_ids,
     answer_speed,
     batch_slots_on,
@@ -362,6 +366,8 @@ from strata_control import gpu_roles  # noqa: E402
 from serve import ready as ready_file  # noqa: E402
 from serve import owner_guard  # noqa: E402
 from serve import launch_identity  # noqa: E402
+from serve.server_parts.conversation_cache import ConvCacheLog
+from serve.prometheus import llama_counters, render_llama
 from serve.server_parts import sampling as sampling_protocol  # noqa: E402
 from serve import logit_bias as bias_api  # noqa: E402
 from serve import lifeline  # noqa: E402
@@ -373,7 +379,6 @@ from serve import images as images_api  # noqa: E402
 
 
 # the DONE line's drafts_<kind>=<offered>:<accepted> fields: the speculative drafts by their source (numbers only; /metrics)
-DRAFT_KINDS = ("mtp", "lookup", "dflash2")
 DRAFT_KIND_KEYS = {"drafts_" + k: k for k in DRAFT_KINDS}
 
 
@@ -667,157 +672,6 @@ def narrate_start(log_path: str, offset: int, args: list, done: threading.Event,
         if time.time() - last > heartbeat:
             last = time.time()
             print(f"[strata] still starting ({time.time() - t0:.0f} s) - please wait ...", flush=True)
-
-
-class ConvCacheLog:
-    """#596: the engine's conversation cache as its log tells it (the engine writes "strata serve: conversation
-    cache: parked N tokens ...; parked=P bytes=B evictions=E" and "restored N tokens ...; parked=P bytes=B" to stderr,
-    which is the log): read on from where it was last read, from the start of the engine's current run."""
-    # #879: these two completed recovery messages follow ConversationCache::clear(), which removes every parked
-    # entry and its retained K/V.  Keep history counters: the clear is not a cache park or restore event.
-    CLEARED = re.compile(
-        r"strata serve: after non-finite logits \(#879\): (?:the restored session replaces the live one; dropped \d+ parked "
-        r"conversations?|dropped the live session, \d+ checkpoints?, \d+ parked conversations? and \d+ idle slots? "
-        r"\(\d+ running slots? not kept after their reply\); reading this prompt from token 0)$")
-    EVENT = re.compile(r"conversation cache: (parked|skipped|restored) (\d+) tokens.*?parked=(\d+) bytes=(\d+)"
-                       r"(?: evictions=(\d+))?")
-    DROPPED = re.compile(r"conversation cache: dropped \d+ superseded .*?parked=(\d+)")
-    # #6081: a park the cache refused, by reason (the engine's "skip parking (...)" / "allocation failed" lines; a
-    # "skipped N tokens" line is put()'s refusal).  The first match names the reason; any other text is the size
-    # estimate's own error ("estimate").
-    SKIP = re.compile(r"conversation cache: (?:skip parking \((.*)\)|allocation failed; skip parking)")
-    REASONS = (("gave no memory back", "ram_no_progress"), ("physical RAM admission", "ram_floor"),
-               ("RAM floor after capture", "ram_after_capture"), ("exceeds available budget", "budget"),
-               ("below the", "short"), ("stage CUDA", "estimate"))
-    READ_MAX = 1 << 20                                  # at most the last MiB of new lines per read
-    # 0.2.25: strata-inkling's own words (ink_serve.h): a conversation parked in host RAM (--slot-cache-mib) and put back, one dropped when the budget is full, and the disk layer
-    # (--conversation-cache-dir): on at start, a conversation written to a file, one read back (also after a restart).
-    INK_PARK = re.compile(r"\[ink-serve\] slot \d+: conversation of (\d+) tokens parked in host RAM \(([\d.]+) MiB; (\d+) parked, ([\d.]+) of ([\d.]+) MiB\)")
-    INK_BACK = re.compile(r"\[ink-serve\] slot \d+: parked conversation of (\d+) tokens put back \((\d+) parked, ([\d.]+) MiB\)")
-    INK_DROP = re.compile(r"\[ink-serve\] parked conversation of (\d+) tokens dropped")
-    INK_NOFIT = re.compile(r"\[ink-serve\] a conversation of \d+ tokens \([\d.]+ MiB\) does not fit the [\d.]+ MiB slot cache")
-    INK_DISK_ON = re.compile(r"\[ink-serve\] conversation cache on: .*?, (\d+) conversation file\(s\), ([\d.]+) of ([\d.]+) MiB")
-    INK_DISK_WRITE = re.compile(r"\[ink-serve\] slot \d+: conversation of (\d+) tokens written to the conversation cache \([\d.]+ MiB, [\d.]+ s; (\d+) file\(s\), ([\d.]+) of ([\d.]+) MiB\)")
-    INK_DISK_READ = re.compile(r"\[ink-serve\] slot \d+: conversation of (\d+) tokens read from the conversation cache")
-
-    def __init__(self):
-        self.key, self.pos = None, 0
-        self.lock = threading.Lock()                    # polls come from several request / monitor threads at once
-        self.reset()
-
-    def reset(self):
-        self.after_write = False                        # the line before was a conversation file write: the RAM-park line that follows is the same park
-        self.state = {"parked": 0, "bytes": 0, "evictions": 0, "parks": 0, "restores": 0, "last_event": None,
-                      "last_tokens": None, "last_at": None, "refused": {}, "refused_total": 0, "last_refused": None,
-                      "disk_on": False, "disk_files": 0, "disk_mib": 0.0, "disk_cap_mib": 0.0, "disk_writes": 0, "disk_reads": 0}
-
-    def poll(self, path, start) -> dict:
-        """The state after the log's new lines; `start` is where the engine's current run began in it.  One poll at a
-        time: a second one moved `pos` between the size check and the seek and raised ValueError (negative seek)."""
-        with self.lock:
-            st = self._poll(path, start)
-            st["refused"] = dict(st["refused"])         # a copy: the caller's view does not move with later polls
-            return st
-
-    def _refused(self, reason: str) -> None:
-        st = self.state
-        st["refused"][reason] = st["refused"].get(reason, 0) + 1
-        st["refused_total"] += 1
-        st["last_refused"] = reason
-
-    def _ink_line(self, line: str, now: float) -> None:
-        """One line of strata-inkling's serve loop (see INK_*): the same card, the same counters."""
-        st = self.state
-        m = self.INK_PARK.search(line)
-        if m:
-            st["parked"], st["bytes"] = int(m.group(3)), int(float(m.group(4)) * 1048576)
-            if not self.after_write:                     # with the disk layer on, the write line already counted this park
-                st["parks"] += 1
-            self.after_write = False
-            st["last_event"], st["last_tokens"], st["last_at"] = "parked", int(m.group(1)), now
-            return
-        m = self.INK_BACK.search(line)
-        if m:
-            st["parked"], st["bytes"] = int(m.group(2)), int(float(m.group(3)) * 1048576)
-            st["restores"] += 1
-            st["last_event"], st["last_tokens"], st["last_at"] = "restored", int(m.group(1)), now
-            return
-        if self.INK_DROP.search(line):
-            st["evictions"] += 1
-            return
-        if self.INK_NOFIT.search(line):
-            self._refused("budget")
-            return
-        m = self.INK_DISK_ON.search(line)
-        if m:
-            st["disk_on"], st["disk_files"], st["disk_mib"], st["disk_cap_mib"] = True, int(m.group(1)), float(m.group(2)), float(m.group(3))
-            return
-        m = self.INK_DISK_WRITE.search(line)
-        if m:
-            st["disk_on"], st["disk_files"], st["disk_mib"], st["disk_cap_mib"] = True, int(m.group(2)), float(m.group(3)), float(m.group(4))
-            st["disk_writes"] += 1
-            st["parks"] += 1
-            self.after_write = True
-            st["last_event"], st["last_tokens"], st["last_at"] = "parked", int(m.group(1)), now
-            return
-        m = self.INK_DISK_READ.search(line)
-        if m:
-            st["disk_reads"] += 1
-            st["restores"] += 1
-            st["last_event"], st["last_tokens"], st["last_at"] = "restored from disk", int(m.group(1)), now
-
-    def _poll(self, path, start) -> dict:
-        if not path or start is None:
-            return dict(self.state)
-        if self.key != (path, start):                   # another start of the engine: its cache starts empty
-            self.key, self.pos = (path, start), start
-            self.reset()
-        try:
-            size = os.path.getsize(path)
-            if size < self.pos:                         # the log was emptied or replaced
-                self.pos = 0
-            if size - self.pos > self.READ_MAX:
-                self.pos = size - self.READ_MAX
-            with open(path, "rb") as f:
-                f.seek(self.pos)
-                data = f.read(size - self.pos)
-        except OSError:
-            return dict(self.state)
-        end = data.rfind(b"\n") + 1                     # whole lines only: the rest is read next time
-        self.pos += end
-        now = time.time()
-        for line in data[:end].decode("utf-8", "replace").splitlines():
-            if "[ink-serve]" in line:
-                self._ink_line(line, now)
-                continue
-            if "conversation cache:" not in line:
-                if self.CLEARED.fullmatch(line):
-                    self.state["parked"] = self.state["bytes"] = 0
-                continue
-            m = self.EVENT.search(line)
-            if m:
-                st = self.state
-                st["parked"], st["bytes"] = int(m.group(3)), int(m.group(4))
-                if m.group(5) is not None:
-                    st["evictions"] = int(m.group(5))
-                if m.group(1) != "skipped":
-                    st["parks" if m.group(1) == "parked" else "restores"] += 1
-                    st["last_event"], st["last_tokens"], st["last_at"] = m.group(1), int(m.group(2)), now
-                else:
-                    self._refused("put")
-                continue
-            m = self.DROPPED.search(line)
-            if m:
-                self.state["parked"] = int(m.group(1))
-                continue
-            m = self.SKIP.search(line)
-            if m:
-                text = m.group(1)
-                if text is None:
-                    self._refused("alloc")
-                else:
-                    self._refused(next((r for k, r in self.REASONS if k in text), "estimate" if text else "other"))
-        return dict(self.state)
 
 
 EOS_IDS = {248044, 248046}   # <|endoftext|>, <|im_end|>: the engine's default --eos-ids
@@ -4499,10 +4353,7 @@ class Service:
         self.request_trace = threading.local()
         self.history = collections.deque(maxlen=500)    # the last finished requests, newest last (GET /metrics)
         # since the server started (the Monitor's totals, issue #35)
-        self.totals = {"since": time.time(), "requests": 0, "prompt_tokens": 0, "reused": 0, "output_tokens": 0,
-                       "prompt_ms": 0.0, "decode_ms": 0.0,
-                       "drafts_offered": 0, "drafts_accepted": 0,   # #457: the MTP drafts, summed where reported
-                       "drafts_by_kind": {k: {"offered": 0, "accepted": 0} for k in DRAFT_KINDS}}   # the same by source, where the engine says
+        self.totals = initial_totals(time.time())
         self.last_timings = None                         # the last finished request's, llama.cpp's names (/v1/status)
         # /metrics/prometheus' two throughput gauges need the totals as they stood at the last scrape, because
         # llama.cpp averages them over the window between two scrapes (#2341).
@@ -5606,7 +5457,7 @@ class Service:
             if self.live_reqs:                          # parallel requests: the newest one's status
                 s = {**s, **dict(list(self.live_reqs.values())[-1][0]), "queued": s.get("queued", 0)}
             hist = list(self.history)
-            totals = dict(self.totals)
+            totals = snapshot_totals(self.totals)
         now = time.time()
         progress = getattr(self.engine, "progress", None)
         if s.get("busy") and s.get("first_token") is None:
@@ -5654,11 +5505,11 @@ class Service:
                   "gen": getattr(self.engine, "gen", None),
                   **dict(getattr(self.engine, "info", {}) or {})}
         if getattr(self.engine, "ling32_engine", False) is True:     # Ling-3.2-Air: the memory tier, experts per tier, the lookahead hit rate, tok/s (serve/ling32_kind.py)
-            engine["ling32"] = ling32_kind.stats_view(getattr(self.engine, "info", None), getattr(self.engine, "last", None), getattr(self.engine, "stat", None), self.totals, args=(getattr(self.engine, "spawn", None) or (None, []))[1])
+            engine["ling32"] = ling32_kind.stats_view(getattr(self.engine, "info", None), getattr(self.engine, "last", None), getattr(self.engine, "stat", None), totals, args=(getattr(self.engine, "spawn", None) or (None, []))[1])
         if getattr(self.vision, "cpu_note", None):         # the card had no room for the picture reader: the Terminal says so in its summary
             engine["vision_note"] = self.vision.cpu_note
         tel = self.telemetry.snapshot() if getattr(self, "telemetry", None) else {"now": {}, "history": {}, "static": {}}
-        parked = self.conv_log.poll(getattr(self.engine, "log_path", None), getattr(self.engine, "log_start", None))
+        parked = self.conv_log.snapshot(self.engine)
         return {"engine": engine, "live": live, "requests": hist[::-1][:None if all_requests else 12],
                 "conversation_cache": conversation_cache_view(engine, hist, totals, parked),
                 "requests_kept": len(hist), "totals": totals, "hardware": tel["now"],
@@ -5669,65 +5520,19 @@ class Service:
         """GET /metrics/prometheus: the totals and what is running in Prometheus' text format, under llama-server's
         metric names (llamacpp:*) so its dashboards work unchanged; the drafts and requests as strata:*."""
         with self.status_lock:
-            s, t = dict(self.status), dict(self.totals)
+            s, t = dict(self.status), snapshot_totals(self.totals)
             running = len(self.live_reqs) or int(bool(s.get("busy")))
-            prompt_n = t["prompt_tokens"] - t["reused"]               # what was read, as llama.cpp counts it
-            prompt_s, decode_s = t["prompt_ms"] / 1000, t["decode_ms"] / 1000
-            # llama.cpp reads these two gauges from a bucket it resets on every scrape (server_metrics::bucket,
-            # "the gauges are averaged over the window between two scrapes"), so an idle server reports 0 rather
-            # than its lifetime average. Keep the same window here, or the names lie to llama.cpp dashboards.
-            was_prompt_n, was_prompt_s, was_predicted_n, was_decode_s = self.scrape_bucket
-            self.scrape_bucket = (prompt_n, prompt_s, t["output_tokens"], decode_s)
-        d_prompt_n, d_prompt_s = prompt_n - was_prompt_n, prompt_s - was_prompt_s
-        d_predicted_n, d_decode_s = t["output_tokens"] - was_predicted_n, decode_s - was_decode_s
-        rows = [
-            ("llamacpp:prompt_tokens_total", "counter", "Prompt tokens read", prompt_n),
-            ("llamacpp:prompt_tokens_cached_total", "counter", "Prompt tokens the conversation cache already held",
-             t["reused"]),
-            ("llamacpp:prompt_seconds_total", "counter", "Prompt read time", prompt_s),
-            ("llamacpp:tokens_predicted_total", "counter", "Tokens generated", t["output_tokens"]),
-            ("llamacpp:tokens_predicted_seconds_total", "counter", "Generation time", decode_s),
-            ("llamacpp:prompt_tokens_seconds", "gauge", "Average prompt read throughput in tokens/s, since the last scrape",
-             d_prompt_n / d_prompt_s if d_prompt_s > 0 else 0),
-            ("llamacpp:predicted_tokens_seconds", "gauge", "Average generation throughput in tokens/s, since the last scrape",
-             d_predicted_n / d_decode_s if d_decode_s > 0 else 0),
-            ("llamacpp:requests_processing", "gauge", "Requests running", running),
-            ("llamacpp:requests_deferred", "gauge", "Requests waiting their turn", s.get("queued") or 0),
-            ("strata:requests_total", "counter", "Requests finished", t["requests"]),
-            ("strata:drafts_offered_total", "counter", "Speculative draft tokens offered", t["drafts_offered"]),
-            ("strata:drafts_accepted_total", "counter", "Speculative draft tokens accepted", t["drafts_accepted"]),
-            ("strata:tool_calls_unread_total", "counter", "<tool_call> blocks returned as text (an undeclared name or a form the template does not use)",
-             t.get("tool_calls_unread", 0)),
-            ("strata:tool_markup_retries_total", "counter", "Replies that ended in tool-call markup that is no call and were written again once (STRATA_TOOL_MARKUP_RETRY)",
-             t.get("tool_markup_retries", 0)),
-            ("strata:tool_args_repaired_total", "counter", "Tool call arguments (a JSON array or object) that were damaged and read as written",
-             t.get("tool_args_repaired", 0)),
-            ("strata:model_loaded", "gauge", "1 while the model is loaded", int(self.loaded())),
-        ]
-        # #6081: the conversation cache from the engine's log: parks, restores, evictions and the refused parks by reason
-        cc = self.conv_log.poll(getattr(self.engine, "log_path", None), getattr(self.engine, "log_start", None))
-        rows += [
-            ("strata:conversation_cache_parked", "gauge", "Conversations parked now", cc["parked"]),
-            ("strata:conversation_cache_parks_total", "counter", "Conversations parked", cc["parks"]),
-            ("strata:conversation_cache_restores_total", "counter", "Parked conversations restored", cc["restores"]),
-            ("strata:conversation_cache_evictions_total", "counter", "Parked conversations evicted", cc["evictions"]),
-        ]
-        refused = "strata:conversation_cache_refused_total"
-        by_kind = t.get("drafts_by_kind") or {}
-        kinds = "".join(f"# HELP strata:drafts_{w}_by_kind_total Speculative draft tokens {w}, by their source\n"
-                        f"# TYPE strata:drafts_{w}_by_kind_total counter\n" +
-                        "".join(f'strata:drafts_{w}_by_kind_total{{kind="{k}"}} {by_kind[k][w]}\n' for k in sorted(by_kind))
-                        for w in ("offered", "accepted"))
-        return ("".join(f"# HELP {name} {help_}\n# TYPE {name} {kind}\n{name} {value}\n" for name, kind, help_, value in rows) +
-                f"# HELP {refused} Conversations the cache did not park, by reason\n# TYPE {refused} counter\n" +
-                "".join(f'{refused}{{reason="{r}"}} {n}\n' for r, n in sorted(cc["refused"].items())) + kinds)
+            previous = self.scrape_bucket
+            self.scrape_bucket = current = llama_counters(t)
+        return render_llama(s, t, running, self.loaded(), self.conv_log.snapshot(self.engine),
+                            previous, current)
 
     def v1_status(self) -> dict:
         """GET /v1/status: what this server is and does, for a client that would rather ask than guess (a front-end
         that polls its OpenAI-compatible server's status, collabosm's for one): the model and its window, images,
         the APIs, what is running, and the last request's timings in llama.cpp's names.  /metrics has the rest."""
         with self.status_lock:
-            s, totals = dict(self.status), dict(self.totals)
+            s, totals = dict(self.status), snapshot_totals(self.totals)
             last_t, last_at = (dict(self.last_timings) if self.last_timings else None), self.last_request_at
             running = len(self.live_reqs) if self.live_reqs else int(bool(s.get("busy")))
         tel = self.telemetry.snapshot() if getattr(self, "telemetry", None) else {"now": {}, "static": {}}
@@ -5757,7 +5562,7 @@ class Service:
                          "in_flight": running + int(s.get("queued") or 0),
                          "last_request_at": int(last_at) if last_at else None},
             "last_timings": last_t,
-            **({"ling32": ling32_kind.stats_view(getattr(self.engine, "info", None), getattr(self.engine, "last", None), getattr(self.engine, "stat", None), self.totals, args=(getattr(self.engine, "spawn", None) or (None, []))[1])}
+            **({"ling32": ling32_kind.stats_view(getattr(self.engine, "info", None), getattr(self.engine, "last", None), getattr(self.engine, "stat", None), totals, args=(getattr(self.engine, "spawn", None) or (None, []))[1])}
                if getattr(self.engine, "ling32_engine", False) is True else {}),
             "vram": dict((getattr(self.engine, "info", {}) or {}).get("vram") or {},
                          elastic=bool((getattr(self.engine, "info", {}) or {}).get("vram_elastic"))),
@@ -6948,18 +6753,7 @@ class Service:
                             self.history.append(record)
                             if not admission_rejected:                  # #3040: a refused admission did no work
                                 t = self.totals
-                                t["requests"] += 1
-                                t["prompt_tokens"] += seen
-                                t["reused"] += last.get("reused") or 0
-                                t["output_tokens"] += n
-                                t["prompt_ms"] += last.get("prompt_ms") or 0.0
-                                t["decode_ms"] += last.get("decode_ms") or 0.0
-                                t["drafts_offered"] += last.get("drafts_offered") or 0
-                                t["drafts_accepted"] += last.get("drafts_accepted") or 0
-                                for k, v in (last.get("drafts_by_kind") or {}).items():
-                                    tk = t["drafts_by_kind"].setdefault(k, {"offered": 0, "accepted": 0})
-                                    tk["offered"] += v["offered"]
-                                    tk["accepted"] += v["accepted"]
+                                add_completed(t, seen, n, last)
                                 ft0 = st.get("first_token")             # this request's own (#465: one per request)
                                 self.latencies.observe(ft0 - started if ft0 else None, n,
                                                        (last.get("decode_ms") or 0.0) / 1000, time.time() - started)
