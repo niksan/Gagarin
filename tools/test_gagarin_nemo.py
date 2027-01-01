@@ -8,7 +8,10 @@ import sys
 import tempfile
 import unittest
 
-import prepare
+if __package__:
+    from .nemo import prepare
+else:
+    from nemo import prepare
 
 
 class NemoTests(unittest.TestCase):
@@ -29,7 +32,7 @@ class NemoTests(unittest.TestCase):
                 self.assertNotIn(str(prepare.TERMINAL / "serve/server.py"), cmd)
 
     def test_custom_path(self):
-        p = "/tmp/local nemo.json"
+        p = str(Path.home() / "local nemo.json")
         out = self.run_cli("nemo", "--config", p, "--dry-run")
         self.assertIn(p, shlex.split(out.stdout))
         self.assertNotEqual(self.run_cli("nemo", "--model-dir", "/", "--dry-run").returncode, 0)
@@ -42,7 +45,7 @@ class NemoTests(unittest.TestCase):
         self.assertEqual(cfg["nemochonk_dmtp5"], str(folder / prepare.DRAFT))
         self.assertNotEqual(Path(cfg["tokenizer"]), folder / "tokenizer")
         self.assertEqual(cfg["arch"], "nemochonk")
-        manifest = json.loads(Path(__file__).with_name("files.json").read_text())
+        manifest = json.loads(Path(prepare.__file__).with_name("files.json").read_text())
         self.assertEqual(len(set(n for n, _, _ in manifest)), len(manifest))
         self.assertIn(prepare.DRAFT, [entry[0] for entry in manifest])
         self.assertIn(prepare.MODEL, [entry[0] for entry in manifest])
