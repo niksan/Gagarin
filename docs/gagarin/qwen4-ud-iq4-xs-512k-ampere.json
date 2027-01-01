@@ -33,6 +33,7 @@
   "env": {
     "STRATA_RTX30_Q4_EXACT": "1",
     "STRATA_NATIVE_DENSE_ARENA": "1",
+    "STRATA_KV_PREFETCH": "1",
     "GAGARIN_Q4_SHORT_PREFILL": "1"
   }
 }

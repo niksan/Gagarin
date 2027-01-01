@@ -60,6 +60,8 @@ The LongBench v2 dialogue `d01` tests comprehension. A failing grade includes a 
 
 ## Ampere
 
+**Ampere profile update.** The table in this section predates `STRATA_KV_PREFETCH=1`. The engine now stages the next layer’s KV on a separate CUDA stream. With 522,267 input tokens, prefill rose from 3,664 to 4,354 tokens/s (**+18.8%**). Across two pairs in A/B and B/A order, prefill took 142.73 and 142.32 s with the feature off and 119.99 and 119.93 s with it on. All four requests returned the key. A separate `extended-10` run matched all ten message hashes including reasoning. Both settings passed all eight Python problems and failed `d01`. [Per-request measurements](../gagarin/qwen4-kv-prefetch.csv).
+
 The optional [512K profile](../gagarin/qwen4-ud-iq4-xs-512k-ampere.json) uses the same UD-IQ4_XS files, DFlash-2 and Gagarin HTTP server. The [build script](../../tools/qwen4/build-ampere.sh) compiles the MIT-licensed [Qwen4 backend](https://github.com/Niko1221/Strata/tree/0ad1f3d24c201765f14a0946cff9b4547b2c0daf/engine) for SM86 in a separate directory and applies [Gagarin’s prefill change](../../tools/qwen4/short-prefill.patch). Cold, single-client prompts up to 1,024 tokens use blocks of at most 512. Longer prompts use up to 4,096. Keeping 131,072 KV positions on the GPU and 5.16 GiB of pinned system RAM for the full cache let all 10,240 experts fit in VRAM on our 3090.
 
 | Workload | Passed | Total input | Total output | Prefill, tok/s | Decode, tok/s | Time, s |

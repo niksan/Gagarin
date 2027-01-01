@@ -23,6 +23,8 @@ class AmpereProfile(unittest.TestCase):
         self.assertFalse(fast["answer_room"])
         self.assertEqual(fast["effort"], "high")
         self.assertEqual(fast["env"]["GAGARIN_Q4_SHORT_PREFILL"], "1")
+        self.assertEqual(fast["env"]["STRATA_KV_PREFETCH"], "1")
+        self.assertNotIn("STRATA_KV_PREFETCH", default["env"])
         self.assertEqual(fast["env"]["STRATA_RTX30_Q4_EXACT"], "1")
         args = fast["args"].copy()
         i = args.index("--kv-resident")
