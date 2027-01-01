@@ -38,6 +38,8 @@ python -m pip install -r terminal/requirements.txt tokenizers==0.22.2 huggingfac
 
 Expand a model for the launch command. Each report includes setup instructions, prefill and generation speeds, and test results. Stop the active server with Ctrl+C before switching on one GPU.
 
+Choose a context window at launch. Use `./gagarin qwen4 --ctx 512k --show-profile` to inspect the selected engine and settings without loading weights. [Launch profiles](docs/gagarin/profiles.md) · [Compare runs](docs/gagarin/model-runs.md)
+
 <details><summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen4-35B-A3B</b> &nbsp; · &nbsp; <a href="docs/models/qwen4-35b-a3b.md#benchmarks">Benchmarks ↗</a></summary>
 
 **[Build and download weights](docs/models/qwen4-35b-a3b.md#setup)** · [Raw measurements](docs/gagarin/qwen4-rtx3090.csv) · [Ampere · RTX 3090](docs/models/qwen4-35b-a3b.md#ampere)
@@ -45,7 +47,7 @@ Expand a model for the launch command. Each report includes setup instructions, 
 UD-IQ4_XS at 512K and a smaller IQ3_S profile at 32K. Both use DFlash-2.
 
 ```bash
-./gagarin qwen4 --config docs/gagarin/qwen4-ud-iq4-xs-512k.json --port 8081
+./gagarin qwen4 --ctx 512k
 ```
 
 </details>
@@ -57,7 +59,7 @@ UD-IQ4_XS at 512K and a smaller IQ3_S profile at 32K. Both use DFlash-2.
 IQ3_S with a 512K window, INT8 KV cache and DFlash-2.
 
 ```bash
-./gagarin muse --model-dir models/muse
+./gagarin muse
 ```
 
 </details>
@@ -69,7 +71,7 @@ IQ3_S with a 512K window, INT8 KV cache and DFlash-2.
 IQ2_XXS and DMTP-5. The guide compares 256K and 512K on the same GPU.
 
 ```bash
-./gagarin nemo --port 8082
+./gagarin nemo --ctx 256k
 ```
 
 </details>
@@ -78,7 +80,7 @@ Run `./gagarin muse --banner` to preview the terminal rocket without loading a m
 
 ## API
 
-For Muse use `http://127.0.0.1:8080/v1` and `muse-glimmer`. The Qwen4 example uses port `8081` and `qwen4-35b-a3b`. The NemoChonk example uses port `8082` and model ID `nemochonk-gsq-rco-iq2_xxs`. Check the active model with `GET /v1/models`.
+The server listens on `http://127.0.0.1:8080/v1` by default. Change the port with `--port`. Use `GET /v1/models` to check the active model ID. Use `qwen4-35b-a3b` for Qwen4, `muse-glimmer` for Muse and `nemochonk-gsq-rco-iq2_xxs` for Mistral.
 
 ```bash
 curl -sS http://127.0.0.1:8080/v1/chat/completions \

@@ -38,6 +38,8 @@ python -m pip install -r terminal/requirements.txt tokenizers==0.22.2 huggingfac
 
 Раскройте модель, чтобы скопировать команду запуска. На странице каждой модели приведены команды установки, скорость префилла и генерации, а также результаты тестов. Перед сменой модели на одной карте остановите сервер сочетанием Ctrl+C.
 
+Размер окна можно выбрать при запуске. Команда `./gagarin qwen4 --ctx 512k --show-profile` покажет выбранную сборку и настройки без загрузки модели. [Профили запуска](docs/gagarin/profiles.ru.md) · [Сравнение сборок](docs/gagarin/model-runs.ru.md)
+
 <details><summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen4-35B-A3B</b> &nbsp; · &nbsp; <a href="docs/models/qwen4-35b-a3b.ru.md#замеры">Замеры ↗</a></summary>
 
 **[Сборка и загрузка весов](docs/models/qwen4-35b-a3b.ru.md#установка)** · [Исходные замеры](docs/gagarin/qwen4-rtx3090.csv) · [Ampere · RTX 3090](docs/models/qwen4-35b-a3b.ru.md#ampere)
@@ -45,7 +47,7 @@ python -m pip install -r terminal/requirements.txt tokenizers==0.22.2 huggingfac
 UD-IQ4_XS с окном 512K и более компактный IQ3_S с окном 32K. Оба профиля используют DFlash-2.
 
 ```bash
-./gagarin qwen4 --config docs/gagarin/qwen4-ud-iq4-xs-512k.json --port 8081
+./gagarin qwen4 --ctx 512k
 ```
 
 </details>
@@ -57,7 +59,7 @@ UD-IQ4_XS с окном 512K и более компактный IQ3_S с окн�
 IQ3_S, окно 512K, кеш INT8 KV и DFlash-2.
 
 ```bash
-./gagarin muse --model-dir models/muse
+./gagarin muse
 ```
 
 </details>
@@ -69,7 +71,7 @@ IQ3_S, окно 512K, кеш INT8 KV и DFlash-2.
 IQ2_XXS и DMTP-5. В инструкции сравниваются окна 256K и 512K на одной карте.
 
 ```bash
-./gagarin nemo --port 8082
+./gagarin nemo --ctx 256k
 ```
 
 </details>
@@ -78,7 +80,7 @@ IQ2_XXS и DMTP-5. В инструкции сравниваются окна 256
 
 ## API
 
-Для Muse используйте `http://127.0.0.1:8080/v1` и имя `muse-glimmer`. В примере Qwen4 порт — `8081`, имя модели — `qwen4-35b-a3b`. В примере для NemoChonk используются порт `8082` и имя `nemochonk-gsq-rco-iq2_xxs`. Текущую модель можно проверить запросом `GET /v1/models`.
+По умолчанию сервер слушает `http://127.0.0.1:8080/v1`. Для другого порта передайте `--port`. Имя запущенной модели можно узнать через `GET /v1/models`. Для Qwen4 это `qwen4-35b-a3b`, для Muse — `muse-glimmer`, для Mistral — `nemochonk-gsq-rco-iq2_xxs`.
 
 ```bash
 curl -sS http://127.0.0.1:8080/v1/chat/completions \

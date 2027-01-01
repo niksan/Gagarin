@@ -94,7 +94,7 @@ hf download strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata \
   tokenizer/tekken.json tokenizer/tokenizer.json tokenizer/params.json \
   tokenizer/config.json tokenizer/generation_config.json \
   tokenizer/preprocessor_config.json tokenizer/tokenizer_config.json --local-dir models/nemo
-python tools/nemo/prepare.py --model-dir models/nemo --ctx 262144
+python tools/nemo/prepare.py --ctx 256k
 ./gagarin nemo --port 8082
 ```
 
@@ -104,20 +104,18 @@ To reuse an existing download, skip both `hf download` commands and pass its roo
 
 ### Switch to 512K
 
-Stop the server and reuse the same files. The preparation step rewrites `build/nemo/runner.json`. Omitting `--ctx` restores the 32K default.
+Stop the previous server. Pass `--profile auto` to reproduce the original 512K measurements with the standard NCX memory policy. Both commands below preserve the prepared profile.
 
 ```bash
-python tools/nemo/prepare.py --model-dir models/nemo --ctx 524288
-./gagarin nemo --port 8082
+./gagarin nemo --ctx 512k --profile auto --port 8082
 ```
 
 ### 512K with on-demand KV allocation
 
-With `--kv-grow`, NCX allocates GPU pages for KV as the context grows. The profile is saved separately from `runner.json`. Use the same downloaded weights.
+With `--ctx 512k`, Gagarin enables on-demand GPU allocation for KV. The launcher can reuse a profile saved by `prepare.py --ctx 512k --kv-grow` or derive one from the prepared configuration.
 
 ```bash
-python tools/nemo/prepare.py --model-dir models/nemo --ctx 524288 --kv-grow
-./gagarin nemo --config build/nemo/runner-512k-grow.json --port 8082
+./gagarin nemo --ctx 512k --port 8082
 ```
 
 | Workload | Passed | Total input | Total output | Prefill, tok/s | Decode, tok/s | Time, s |

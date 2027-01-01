@@ -75,7 +75,7 @@ RTX 3090 24 ГБ, Ryzen 5 3600, 32 ГБ ОЗУ, Ubuntu 26.04, CUDA 13.4. Пер�
 
 ```bash
 bash tools/qwen4/build-ampere.sh
-./gagarin qwen4 --config docs/gagarin/qwen4-ud-iq4-xs-512k-ampere.json --port 8081
+./gagarin qwen4 --profile ampere --port 8081
 ```
 
 ## Установка
@@ -110,7 +110,7 @@ python terminal/tools/qwen4_split_gguf.py \
   --out models/qwen4/UD-IQ4_XS/trunk40.gguf
 python terminal/tools/iq_pack.py --gguf models/qwen4/UD-IQ4_XS/trunk40.gguf \
   --out models/qwen4/UD-IQ4_XS/pack --compat-bf16
-./gagarin qwen4 --config docs/gagarin/qwen4-ud-iq4-xs-512k.json --port 8081
+./gagarin qwen4 --profile builtin --port 8081
 ```
 
 В этой сборке возможно предупреждение RoPE о 262 144 токенах. [Резервное значение в движке](../../engine/include/strata/kernels/rope_scaling.hpp) отличается от 1 048 576 позиций в метаданных исходного и подготовленного GGUF и в [карточке Qwen](https://huggingface.co/Qwen/Qwen4-35B-A3B). В замерах параметры вращения позиций оставлены штатными.

@@ -94,7 +94,7 @@ hf download strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata \
   tokenizer/tekken.json tokenizer/tokenizer.json tokenizer/params.json \
   tokenizer/config.json tokenizer/generation_config.json \
   tokenizer/preprocessor_config.json tokenizer/tokenizer_config.json --local-dir models/nemo
-python tools/nemo/prepare.py --model-dir models/nemo --ctx 262144
+python tools/nemo/prepare.py --ctx 256k
 ./gagarin nemo --port 8082
 ```
 
@@ -104,20 +104,18 @@ python tools/nemo/prepare.py --model-dir models/nemo --ctx 262144
 
 ### Переход на 512K
 
-Остановите сервер и используйте уже скачанные файлы. Подготовка перезаписывает `build/nemo/runner.json`. Если опустить `--ctx`, вернётся исходное окно 32K.
+Остановите предыдущий сервер. Для воспроизведения исходных замеров 512K со стандартным распределением памяти NCX укажите `--profile auto`. Обе команды ниже сохраняют исходный профиль.
 
 ```bash
-python tools/nemo/prepare.py --model-dir models/nemo --ctx 524288
-./gagarin nemo --port 8082
+./gagarin nemo --ctx 512k --profile auto --port 8082
 ```
 
 ### 512K с динамическим KV-кешем
 
-При `--kv-grow` сервер NCX выделяет видеопамять под KV по мере роста контекста. Профиль хранится отдельно от `runner.json`. Повторно скачивать модель не нужно.
+При `--ctx 512k` память под KV выделяется по мере роста контекста. Если ранее запускали `prepare.py --ctx 512k --kv-grow`, Gagarin использует готовый профиль. Иначе он создаст профиль на основе существующей конфигурации.
 
 ```bash
-python tools/nemo/prepare.py --model-dir models/nemo --ctx 524288 --kv-grow
-./gagarin nemo --config build/nemo/runner-512k-grow.json --port 8082
+./gagarin nemo --ctx 512k --port 8082
 ```
 
 | Набор | Пройдено | Всего на входе | Всего на выходе | Префилл, ток/с | Генерация, ток/с | Время, с |

@@ -75,7 +75,7 @@ Prepare the UD-IQ4_XS weights below first. Stop the server, activate the project
 
 ```bash
 bash tools/qwen4/build-ampere.sh
-./gagarin qwen4 --config docs/gagarin/qwen4-ud-iq4-xs-512k-ampere.json --port 8081
+./gagarin qwen4 --profile ampere --port 8081
 ```
 
 ## Setup
@@ -110,7 +110,7 @@ python terminal/tools/qwen4_split_gguf.py \
   --out models/qwen4/UD-IQ4_XS/trunk40.gguf
 python terminal/tools/iq_pack.py --gguf models/qwen4/UD-IQ4_XS/trunk40.gguf \
   --out models/qwen4/UD-IQ4_XS/pack --compat-bf16
-./gagarin qwen4 --config docs/gagarin/qwen4-ud-iq4-xs-512k.json --port 8081
+./gagarin qwen4 --profile builtin --port 8081
 ```
 
 This build can print a 262,144-token RoPE warning. The [fallback value](../../engine/include/strata/kernels/rope_scaling.hpp) differs from the 1,048,576 positions in the source and prepared GGUF metadata and the [Qwen model card](https://huggingface.co/Qwen/Qwen4-35B-A3B). The test used the default rotary settings.

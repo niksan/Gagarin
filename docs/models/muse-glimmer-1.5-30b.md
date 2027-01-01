@@ -89,7 +89,7 @@ hf download meta-models/Muse-Glimmer-1.5-30B-INT4 \
   --revision a40eef960bfbb0afd41ced4ba1fc168f46d968bf \
   tokenizer.json tokenizer_config.json chat_template.jinja \
   config.json processor_config.json --local-dir models/muse/packed-int4
-./gagarin muse --model-dir models/muse --max-ctx 524288
+./gagarin muse --model-dir models/muse
 ```
 
 The default directory is `~/.local/share/gagarin/muse`. To reduce the window, add `--max-ctx 131072`. The [CPU image encoder](../../engine/src/glimmer15/runner/README.md) needs additional weights and Python packages.
