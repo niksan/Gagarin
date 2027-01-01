@@ -4,6 +4,7 @@ import argparse
 import os
 from pathlib import Path
 import shlex
+import shutil
 import sys
 
 ROOT = Path(__file__).resolve().parent
@@ -11,6 +12,70 @@ NEMO = ROOT / "build/nemo"
 NEMO_SERVER = NEMO / "source/terminal/serve/server.py"
 DATA = Path(os.environ.get("GAGARIN_DATA", Path.home() / ".local/share/gagarin"))
 CONFIG = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "gagarin"
+
+
+# Same 19 x 19 rocket as the NikSan profile. One cell holds two vertical pixels.
+ROCKET = (
+    "...............oooo",
+    "...a.........ooooor",
+    "..aaa......wwooooor",
+    "...a......wwwwooorr",
+    ".........wwwwwwoorr",
+    "........wwbbbwwsrr.",
+    "v......wwblllbwssm.",
+    "...ooooowblllbwssm.",
+    "..ooorwwwbtllbssm..",
+    ".oorrwwwwwbbbsssm..",
+    "orr...wwwwwwsssm...",
+    ".....mwsswwsssm....",
+    "....ommmsssssro....",
+    "...ffoommssmrro....",
+    ".ffyyyrommm.rr.....",
+    "...yffoo...ro....p.",
+    "..fyo.o...ro....ppp",
+    ".fo......rh......p.",
+    "o..................",
+)
+COLORS = {
+    "o": "ff713c", "r": "e74925", "w": "fff4e8", "s": "cfc0d6", "m": "90819f",
+    "b": "35112c", "l": "c6f432", "t": "84bf5f", "f": "ffb23c", "y": "ffed94",
+    "a": "ffb457", "p": "e1c4e6", "v": "ba85c5", "h": "ffd392",
+}
+
+
+def launch_banner(model, port):
+    url = f"http://127.0.0.1:{port}/v1"
+    title = f"Gagarin · {model}"
+    out = sys.stdout
+    if (out.encoding or "utf-8").lower() not in ("utf-8", "utf8"):
+        return f"Gagarin - {model} - {url}"
+    if not out.isatty() or os.environ.get("TERM") == "dumb" or shutil.get_terminal_size().columns < 55:
+        return f"{title} · {url}"
+
+    color = not os.environ.get("NO_COLOR")
+    reset = "\033[0m" if color else ""
+    rgb = {k: ";".join(map(str, bytes.fromhex(v))) for k, v in COLORS.items()}
+
+    def cell(top, bottom):
+        if not color:
+            return (" ", "▀", "▄", "█")[(top not in ".b") + 2 * (bottom not in ".b")]
+        if top == bottom == ".":
+            return " "
+        if top == ".":
+            return f"\033[38;2;{rgb[bottom]}m▄{reset}"
+        bg = f";48;2;{rgb[bottom]}" if bottom != "." else ""
+        return f"\033[38;2;{rgb[top]}{bg}m▀{reset}"
+
+    locale = os.environ.get("LC_ALL") or os.environ.get("LC_MESSAGES") or os.environ.get("LANG", "")
+    slogan = "Поехали!" if locale.lower().startswith("ru") else "Let's go!"
+    accent = f"\033[1;38;2;{rgb['l']}m" if color else ""
+    text = {2: title, 4: f"{accent}{slogan}{reset}", 6: f"{accent}●{reset} {url}"}
+    pixels = (*ROCKET, "." * len(ROCKET[0]))
+    lines = []
+    for row, (top, bottom) in enumerate(zip(pixels[::2], pixels[1::2])):
+        icon = "".join(cell(a, b) for a, b in zip(top, bottom))
+        lines.append(("  " + icon + "    " + text.get(row, "")).rstrip())
+    return "\n" + "\n".join(lines) + "\n"
 
 
 def command(args, extra):
@@ -39,7 +104,9 @@ def command(args, extra):
 def main():
     parser = argparse.ArgumentParser(prog="gagarin", description=__doc__)
     parser.add_argument("model", choices=("muse", "qwen4", "nemo"))
-    parser.add_argument("--dry-run", action="store_true", help="show the command without loading weights")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--banner", action="store_true", help="preview the terminal banner and exit")
+    mode.add_argument("--dry-run", action="store_true", help="show the command without loading weights")
     parser.add_argument("--model-dir", type=Path, help="directory with the Muse GGUFs and packed-int4/")
     parser.add_argument("--config", type=Path, help="local Qwen4 or NemoChonk JSON profile")
     parser.add_argument("--port", type=int, default=8080)
@@ -50,6 +117,9 @@ def main():
         parser.error("--config applies to qwen4 and nemo")
     if args.model_dir and args.model != "muse":
         parser.error("--model-dir applies to muse")
+    if args.banner:
+        print(launch_banner(args.model, args.port))
+        return
     cmd = command(args, extra)
     if args.dry_run:
         print(shlex.join(cmd))
@@ -65,7 +135,7 @@ def main():
             parser.error("run bash tools/nemo/build.sh and python tools/nemo/prepare.py first")
         os.environ.setdefault("OMP_NUM_THREADS", "4")
         os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
-    print(f"Gagarin · {args.model} · http://127.0.0.1:{args.port}/v1", flush=True)
+    print(launch_banner(args.model, args.port), flush=True)
     os.execv(cmd[0], cmd)
 
 
