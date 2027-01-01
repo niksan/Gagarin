@@ -3,6 +3,8 @@ This independent project focuses on the shared inference engine, Qwen4, Muse Gli
 
 For performance comparisons, use [the Gagarin benchmark protocol](docs/gagarin/test-suites.md) and [the pinned suites](docs/gagarin/suites.json). Start with `common-3` unless another workload is requested. Keep the local Python tests, solutions, model outputs and LongBench documents out of Git. Grade generated code only in an isolated sandbox. Distinguish short timing probes from completed answers.
 
+Use the [architecture map](docs/gagarin/architecture.md) to identify the active server, runner and memory policy. Check the [launch profiles](docs/gagarin/profiles.md) before comparing builds. Keep local model directories in place during setup and run installation tests in a disposable checkout.
+
 ## Historical Strata guidance
 The following material describes the parent project. Its published releases and update channels belong to Strata. For Gagarin, use the local checkout and local builds.
 
