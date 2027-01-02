@@ -1,6 +1,7 @@
 """Long replies arrive in many small pieces. Joining them must preserve intermediate snapshots and cut calls."""
 from __future__ import annotations
 
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -9,7 +10,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve.frontend import Event, ToolCall  # noqa: E402
 from serve.responses import Assembler  # noqa: E402
 from serve.server_parts.anthropic_api import anthropic_collect  # noqa: E402
-from serve.server_parts.openai_api import openai_collect  # noqa: E402
+from serve.server_parts.openai_api import _structured_logprobs, openai_collect  # noqa: E402
+from serve.structured import StructuredOutputError, prepare_format, validated_json  # noqa: E402
 
 
 class Fragment(str):
@@ -20,6 +22,29 @@ class Fragment(str):
 
 
 class ReplyFragments(unittest.TestCase):
+    def test_responses_fenced_json_preserves_markdown_inside_strings(self):
+        _, validator = prepare_format({"type": "json_object"}, [])
+        obj = {"example": "```python\nprint(\"{}\")\n```", "done": True}
+        asm = Assembler({}, "test", 2, {}, False, json_mode=True)
+        for ch in "```json\n" + json.dumps(obj) + "\n```":
+            self.assertEqual(asm.feed(Event("content", ch)), [])
+        events = asm.finish({"finish": "stop"}, lambda s, f: validated_json(s, validator, f))
+        self.assertEqual(json.loads(events[-1]["response"]["output"][0]["content"][0]["text"]), obj)
+
+    def test_chat_fenced_json_keeps_logprobs_for_literal_backticks(self):
+        inner = '{"marker": "```"}'
+        raw = "```json\r\n" + inner + "\r\n  ```"
+        choice = {"message": {"content": raw}, "logprobs": {"content": [{"token": c} for c in raw]}}
+        content, logprobs = _structured_logprobs(choice, '{"marker":"```"}')
+        self.assertEqual(content, inner)
+        self.assertEqual("".join(e["token"] for e in logprobs["content"]), inner)
+
+    def test_later_json_cannot_rescue_an_invalid_first_fence(self):
+        _, validator = prepare_format({"type": "json_object"}, [])
+        for suffix in ("\n  ```\n```json\n{}\n```", "```\n{}"):
+            with self.subTest(suffix=suffix), self.assertRaises(StructuredOutputError):
+                validated_json("```json\ninvalid" + suffix, validator, "stop")
+
     def test_responses_snapshots_and_failure_keep_the_text_so_far(self):
         asm = Assembler({}, "test", 2, {}, True)
         for word in ("考", "え"):

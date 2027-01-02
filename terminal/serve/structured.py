@@ -206,7 +206,11 @@ def extract_json(text: str) -> str:
         if first != -1:
             end = s.find("```", first + 1)
             if end != -1:
-                s = s[first + 1:end].strip()
+                # Only start an object inside the first fence. Once it starts, let the
+                # string-aware brace scan below find its end, as a value can contain ```.
+                if s.find("{", first + 1, end) == -1:
+                    return s[first + 1:end].strip()
+                s = s[first + 1:].lstrip()
     start = s.find("{")
     if start == -1:
         return s
