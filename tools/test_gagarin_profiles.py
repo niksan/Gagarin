@@ -10,8 +10,10 @@ import tempfile
 import unittest
 
 if __package__:
+    from .gagarin_runtime.hardware import Device
     from .gagarin_runtime.profiles import resolve_config
 else:
+    from gagarin_runtime.hardware import Device
     from gagarin_runtime.profiles import resolve_config
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -137,6 +139,8 @@ class Profiles(unittest.TestCase):
                 shutil.copyfile(path, root / "docs/gagarin" / path.name)
             selected = resolve_config("qwen4", root, context=524288)
             self.assertEqual(selected.profile, "builtin")
+            flag = "STRATA_PF_PRUNE_L39"
+            self.assertNotIn(flag, selected.data["env"])
             binary = root / "build/qwen4-ampere/strata"
             binary.parent.mkdir(parents=True)
             binary.touch()
@@ -144,6 +148,14 @@ class Profiles(unittest.TestCase):
             self.assertEqual(selected.profile, "ampere")
             self.assertEqual(selected.data["exe"], str(binary))
             self.assertEqual(selected.data["cwd"], str(root))
+            self.assertEqual(selected.data["env"][flag], "1")
+            self.assertEqual(selected.data["env"]["STRATA_KV_PREFETCH"], "1")
+            self.assertEqual(resolve_config("qwen4", root, profile="ampere").data["env"][flag], "1")
+            self.assertNotIn(flag, resolve_config("qwen4", root, context=262144).data["env"])
+            busy = Device("NVIDIA GeForce RTX 3090", "8.6", 24576, 22500, "580.196.11")
+            reduced = resolve_config("qwen4", root, context=524288, device=busy)
+            self.assertEqual(reduced.profile, "ampere")
+            self.assertNotIn(flag, reduced.data["env"])
             self.assertEqual(resolve_config("qwen4", root, context=32768).profile, "iq3-s")
             self.assertEqual(resolve_config("qwen4", root, context=524288, profile="builtin").profile, "builtin")
             self.assertFalse((root / "build/profiles").exists())

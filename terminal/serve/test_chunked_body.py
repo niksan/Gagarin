@@ -4,9 +4,13 @@ apply an otherwise valid JSON body.
 
     python -m unittest serve.test_chunked_body -v
 """
+import gc
+import io
 import json
 import socket
 import unittest
+import weakref
+from unittest.mock import Mock, patch
 from pathlib import Path
 
 from serve.frontend import ChatTemplate
@@ -23,6 +27,64 @@ def chunked(data: bytes, size: int = 7, trailers: bytes = b"") -> bytes:
         piece = data[i:i + size]
         out += b"%x;ext=1" % len(piece) + CRLF + piece + CRLF
     return out + b"0" + CRLF + trailers + CRLF
+
+
+class ChunkedReader(unittest.TestCase):
+    def test_consumed_pieces_are_released_before_the_last_chunk(self):
+        pieces = []
+
+        class Reader(io.BytesIO):
+            def read(self, size):
+                data = super().read(size)
+                if size == 2:  # CRLF
+                    return data
+                view = memoryview(data)  # a bytes-like object we can track without holding it
+                pieces.append(weakref.ref(view))
+                return view
+
+            def readline(self, limit):
+                line = super().readline(limit)
+                if line == b"0\r\n":
+                    gc.collect()
+                    self.retained = sum(ref() is not None for ref in pieces)
+                return line
+
+        data = bytes(range(256)) * 7
+        handler = object.__new__(server.make_handler(None))
+        handler.rfile = Reader(chunked(data, size=7))
+        body = handler._read_chunked(len(data))
+        self.assertIsInstance(body, bytes)
+        self.assertEqual(body, data)
+        self.assertEqual(len(pieces), 256)
+        self.assertLessEqual(handler.rfile.retained, 1)
+
+    def test_small_pieces_then_large_chunk_and_deadline(self):
+        handler = object.__new__(server.make_handler(None))
+        handler.connection = Mock()
+        small = bytes(range(128))
+        large = b"x" * 4096
+        end = b"0\r\n\r\n"
+        tail = chunked(large, size=len(large)).removesuffix(end) + chunked(b"last", size=2)
+        wire = chunked(small, size=1).removesuffix(end) + tail
+        data = small + large + b"last"
+        for keep in (True, False):
+            handler.rfile = io.BytesIO(wire)
+            self.assertEqual(handler._read_chunked(len(data), keep=keep),
+                             data if keep else b"")
+            handler.rfile = io.BytesIO(wire)
+            with patch.object(server.time, "monotonic", side_effect=[0.] * 128 + [1.]):
+                self.assertEqual(handler._read_chunked(len(data), keep=keep, deadline=1.),
+                                 small if keep else b"")
+            self.assertEqual(handler.rfile.read(), tail)
+
+    def test_large_chunk_is_read_in_pieces_and_can_be_discarded(self):
+        data = b"x" * (1 << 20) + b"end"
+        wire = chunked(data, size=len(data), trailers=b"X-Trailer: 1\r\n")
+        handler = object.__new__(server.make_handler(None))
+        for keep in (True, False):
+            handler.rfile = io.BytesIO(wire + b"next")
+            self.assertEqual(handler._read_chunked(len(data), keep=keep), data if keep else b"")
+            self.assertEqual(handler.rfile.read(), b"next")
 
 
 class ChunkedBody(unittest.TestCase):

@@ -7332,7 +7332,9 @@ def make_handler(svc: Service):
             """Decode a chunked body: at most `limit` bytes (BadBody 413 beyond it - the size is checked before a chunk
             is read, so a huge announced chunk is never allocated), BadBody 400 for a malformed one.  keep=False reads
             and drops it (the drain); `deadline` (monotonic) ends the read early."""
+            read_limit = 1 << 20
             parts, total = [], 0
+            small = None
             while True:
                 if deadline is not None:
                     wait = deadline - time.monotonic()
@@ -7343,7 +7345,7 @@ def make_handler(svc: Service):
                 if not line.endswith(b"\n"):
                     raise BadBody(400, "malformed chunked request body")
                 try:
-                    size = int(line.split(b";", 1)[0].strip(), 16)
+                    size = int(line.partition(b";")[0], 16)
                 except ValueError:
                     raise BadBody(400, "malformed chunk size in the request body") from None
                 if size < 0:
@@ -7362,12 +7364,21 @@ def make_handler(svc: Service):
                     raise BadBody(413, f"the request body is larger than {limit >> 20} MiB")
                 left = size
                 while left > 0:
-                    piece = self.rfile.read(min(left, 1 << 20))
+                    piece = self.rfile.read(left if left <= read_limit else read_limit)
                     if not piece:
                         raise BadBody(400, "the chunked request body ended early")
                     left -= len(piece)
                     if keep:
-                        parts.append(piece)
+                        # Coalesce tiny reads. Otherwise the references and temporary
+                        # buffers in bytes.join can cost more than the body itself.
+                        if len(piece) < 128:
+                            if small is None:
+                                small = bytearray()
+                                parts.append(small)
+                            small += piece
+                        else:
+                            small = None
+                            parts.append(piece)
                 if self.rfile.read(2) != b"\r\n":
                     raise BadBody(400, "malformed chunked request body")
 

@@ -86,5 +86,9 @@ def resolve_config(model, root, *, context=None, profile=None, device=None):
         profile, path, context = _nemo_profile(root, context, profile, device)
     else:
         raise ValueError(f"{model} has no managed JSON profile")
-    return managed_config(root, model, Config(path, profile, read_config(path)), context,
+    data = read_config(path)
+    # Keep terminal-layer pruning on the measured 512K / 128K resident KV plan.
+    if profile == "ampere" and (context not in (None, 524288) or resident not in (None, 131072)):
+        data.get("env", {}).pop("STRATA_PF_PRUNE_L39", None)
+    return managed_config(root, model, Config(path, profile, data), context,
                           sampling=server_sampling(model), elastic=profile == "elastic", resident=resident)
