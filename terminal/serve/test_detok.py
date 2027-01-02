@@ -3,6 +3,7 @@ by token, and its cost per token does not grow with the reply.
 
     python -m unittest serve.test_detok      (needs a pack's tokenizer; skipped without one)
 """
+import codecs
 import os
 import random
 import sys
@@ -15,6 +16,31 @@ sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))
 
 from serve.server import Detokenizer  # noqa: E402
+
+
+class ByteStream(unittest.TestCase):
+    class Tokens:
+        @staticmethod
+        def token_bytes(token):
+            return token
+
+    def test_partial_utf8_before_ascii(self):
+        stream = Detokenizer(self.Tokens())
+        self.assertEqual(stream.push(b"abc\xf0\x9f"), "abc")
+        self.assertTrue(stream.pending())
+        self.assertEqual(stream.push(b""), "")
+        self.assertTrue(stream.pending())
+        self.assertEqual(stream.push(b"x"), "\ufffdx")
+        self.assertFalse(stream.pending())
+
+    def test_every_split_matches_incremental_decoder(self):
+        data = "ASCII, привет, 水 🌊".encode() + b"\xed\xa0\x80\xff\xc2A\xe2\x82"
+        for i in range(len(data) + 1):
+            decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+            stream = Detokenizer(self.Tokens())
+            for block in (data[:i], data[i:], b"\xac", b"tail"):
+                self.assertEqual(stream.push(block), decoder.decode(block))
+                self.assertEqual(stream.pending(), bool(decoder.getstate()[0]))
 
 
 def find_tokenizer():

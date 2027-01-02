@@ -347,6 +347,7 @@ uint64_t DirectFile::size() const { return impl_->size; }
 uint32_t DirectFile::sector_alignment() const { return impl_->sector_align; }
 
 bool DirectFile::submit(uint64_t offset, void* buffer, uint32_t length, uint64_t tag, std::string& err) {
+    if (!is_open()) { err = "DirectFile: not open"; return false; }
     const uint32_t align = impl_->sector_align;
     if (offset % align || length % align || ((uintptr_t) buffer) % align || length == 0) {
         err = "DirectFile: unaligned request";
@@ -368,7 +369,7 @@ void DirectFile::wake() {
 
 int DirectFile::wait(Completion* out, int max, int timeout_ms) {
     std::unique_lock<std::mutex> lk(impl_->mu);
-    if (impl_->done.empty() && timeout_ms != 0) {
+    if (impl_->done.empty() && timeout_ms != 0 && is_open()) {
         auto ready = [&] { return !impl_->done.empty(); };
         if (timeout_ms < 0) impl_->cv_done.wait(lk, ready);
         else impl_->cv_done.wait_for(lk, std::chrono::milliseconds(timeout_ms), ready);

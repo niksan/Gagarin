@@ -19,17 +19,26 @@ class Detokenizer:
 
     def __init__(self, tok):
         self.tok, self.ids, self.sent = tok, [], 0
-        self.inc = codecs.getincrementaldecoder("utf-8")(errors="replace") if hasattr(tok, "token_bytes") else None
+        # None selects the legacy tokenizer. Otherwise keep just the pending
+        # UTF-8 bytes between tokens (at most three).
+        self.inc = b"" if hasattr(tok, "token_bytes") else None
 
     def pending(self) -> bool:
         """A character is split across the tokens so far: its first bytes are held."""
         if self.inc is not None:
-            return bool(self.inc.getstate()[0])
+            return bool(self.inc)
         return self.tok.decode(self.ids).endswith("\ufffd")
 
     def push(self, t: int) -> str:
         if self.inc is not None:
-            return self.inc.decode(self.tok.token_bytes(t))
+            data = self.tok.token_bytes(t)
+            # ASCII following a partial character must still emit U+FFFD.
+            if not self.inc and data.isascii():
+                return data.decode("ascii")
+            data = self.inc + data
+            text, used = codecs.utf_8_decode(data, "replace", False)
+            self.inc = data[used:]
+            return text
         self.ids.append(t)
         text = self.tok.decode(self.ids)
         if text.endswith("�"):

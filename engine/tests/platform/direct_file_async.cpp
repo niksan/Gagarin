@@ -25,6 +25,14 @@ int main() {
         { std::ofstream f(name, std::ios::binary); std::string bytes(4096 * 16 + 17, 'x'); f.write(bytes.data(), bytes.size()); }
         DirectFile f;
         std::string error;
+        auto check_closed = [&] {
+            std::string reason;
+            check(!f.submit(0, memory, 4096, 42, reason) && !reason.empty(),
+                  "closed file accepted a read without a worker");
+            Completion c;
+            check(f.wait(&c, 1, 0) == 0, "completion for rejected read");
+        };
+        check_closed();
         setenv("STRATA_IO_THREADS", "4", 1);   // the pool's size (out-of-range values are clamped to 1..64)
         check(f.open(name, error), error.c_str());
         check(f.sector_alignment() >= DirectFile::alignment() && (f.sector_alignment() & (f.sector_alignment() - 1)) == 0,
@@ -49,6 +57,10 @@ int main() {
         waker.join();
         check(f.submit(0, memory, 4096, 99, error), error.c_str());
         f.close(); // Must drain outstanding buffer writes before returning.
+        check_closed();
+        check(!f.open("", error), "opened an empty path");
+        check_closed();
+        error.clear();
         std::memset(memory, 0, 4096);
         check(f.open(name, error), error.c_str());
         check(f.wait(&c, 1, 0) == 0, "stale completion on reopen");
